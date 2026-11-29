@@ -158,6 +158,57 @@ def click_client(hwnd: int, x: int, y: int, *, restore: bool = True, delay: floa
             _set_window_origin(hwnd, original_rect.left, original_rect.top)
 
 
+def click_client_foreground(hwnd: int, x: int, y: int, *, delay: float = 0.15) -> None:
+    """Click with real input after verifying the game owns the cursor target.
+
+    Keep the cursor still and move/restore the window, as for message clicks.
+    A fresh screenshot and source-page check are the caller's responsibility.
+    """
+    width, height = get_client_size(hwnd)
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError(f"client coordinate out of range: ({x}, {y}) not in {width}x{height}")
+    original = RECT()
+    origin = POINT(0, 0)
+    cursor = POINT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(original)):
+        raise ctypes.WinError()
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        raise ctypes.WinError()
+    if not user32.GetCursorPos(ctypes.byref(cursor)):
+        raise ctypes.WinError()
+    _set_window_origin(hwnd, cursor.x - x - (origin.x - original.left),
+                       cursor.y - y - (origin.y - original.top))
+    button_down = False
+    try:
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(delay)
+        actual = POINT(x, y)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(actual)):
+            raise ctypes.WinError()
+        if (actual.x, actual.y) != (cursor.x, cursor.y):
+            raise RuntimeError("foreground click target did not align with cursor")
+        current_cursor = POINT()
+        if not user32.GetCursorPos(ctypes.byref(current_cursor)):
+            raise ctypes.WinError()
+        if (current_cursor.x, current_cursor.y) != (cursor.x, cursor.y):
+            raise RuntimeError("cursor moved before foreground click")
+        target = user32.WindowFromPoint(cursor)
+        if user32.GetForegroundWindow() != hwnd or not (target == hwnd or user32.IsChild(hwnd, target)):
+            raise RuntimeError("target game window does not own foreground click point")
+        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        button_down = True
+        time.sleep(delay)
+        if user32.GetForegroundWindow() != hwnd:
+            raise RuntimeError("target game window lost foreground during click")
+        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        button_down = False
+        time.sleep(delay)
+    finally:
+        if button_down:
+            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        _set_window_origin(hwnd, original.left, original.top)
+
+
 def swipe_client(
     hwnd: int,
     start_x: int,

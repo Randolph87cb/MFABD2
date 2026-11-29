@@ -421,6 +421,9 @@ class PassRewardFlowTests(unittest.TestCase):
             )
             stack.enter_context(patch("pass_rewards._click_logged", click))
             stack.enter_context(patch("pass_rewards.swipe_ratio_logged", swipe))
+            stack.enter_context(patch("pass_rewards._claim_all_target", return_value={
+                "text": "全部获得", "box": [[700, 400], [800, 400], [800, 450], [700, 450]],
+            }))
             stack.enter_context(patch("pass_rewards.dismiss_reward_overlays", dismiss))
             stack.enter_context(patch("pass_rewards.return_to_home", home))
             stack.enter_context(patch("pass_rewards.time.sleep"))
@@ -434,7 +437,7 @@ class PassRewardFlowTests(unittest.TestCase):
         ok, reason, click, _swipe, dismiss, home = self._run(
             captures=[_image()] * 20,
             badges=[[_badge()], [], []],
-            overlays=[True, True, True],
+            overlays=[False, True, True, True],
         )
 
         self.assertTrue(ok)
@@ -464,7 +467,7 @@ class PassRewardFlowTests(unittest.TestCase):
             captures=[_image()] * 20,
             badges=[[_badge()], [], []],
             selected_state="task_page",
-            overlays=[True, True, True],
+            overlays=[False, True, True, True],
         )
 
         self.assertTrue(ok)
@@ -481,7 +484,7 @@ class PassRewardFlowTests(unittest.TestCase):
         ok, reason, click, _swipe, dismiss, home = self._run(
             captures=[_image()] * 24,
             badges=[[first], [first, second], [], []],
-            overlays=[True, True, True, True, True, True],
+            overlays=[False, True, True, True, False, True, True, True],
         )
 
         self.assertTrue(ok)
@@ -495,7 +498,7 @@ class PassRewardFlowTests(unittest.TestCase):
         ok, reason, _click, swipe, _dismiss, _home = self._run(
             captures=[_image()] * 20,
             badges=[[], [], [_badge()], [], []],
-            overlays=[True, True, True],
+            overlays=[False, True, True, True],
         )
 
         self.assertTrue(ok)

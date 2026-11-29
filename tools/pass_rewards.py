@@ -13,6 +13,7 @@ from typing import Any
 
 from PIL import Image
 
+from activity_targets import read_controls, center as target_center, unique_target
 from free_gacha import RunLogger, safe_capture_client
 from game_text_recognition import LabelRecognitionSession, _recognize_label_groups, recognize_home_labels, recognize_reward_overlay_labels
 from home_notifications import detect_home_reward_notification, find_red_exclamation_badges
@@ -107,49 +108,90 @@ def return_from_pass(hwnd: int, *, logger: RunLogger) -> tuple[bool, str]:
 
 def _confirm_selected_pass_panel(image: Image.Image) -> tuple[bool, dict[str, Any]]:
     """Confirm the selected pass panel from either upstream fixed text anchor."""
-    grouped, matches, error = LabelRecognitionSession(image).recognize(
-        {
-            "level_upstream": {"region": PASS_LEVEL_UPSTREAM_REGION, "labels": ("LEVEL",)},
-            "basic_upstream": {"region": PASS_BASIC_UPSTREAM_REGION, "labels": ("基础",)},
-            "level_log": {"region": PASS_LEVEL_LOG_REGION, "labels": ("LEVEL",)},
-            "basic_log": {"region": PASS_BASIC_LOG_REGION, "labels": ("基础",)},
-        }
-    )
+    groups = {
+        "level_upstream": {"region": PASS_LEVEL_UPSTREAM_REGION, "labels": ("LEVEL",)},
+        "basic_upstream": {"region": PASS_BASIC_UPSTREAM_REGION, "labels": ("基础",)},
+        "level_log": {"region": PASS_LEVEL_LOG_REGION, "labels": ("LEVEL",)},
+        "basic_log": {"region": PASS_BASIC_LOG_REGION, "labels": ("基础",)},
+    }
+    grouped, matches, error = LabelRecognitionSession(image).recognize(groups)
     if error is not None:
         return False, error
     found = any(bool(group_matches) for group_matches in matches.values())
+    crop_reread = not found
+    if crop_reread:
+        grouped, matches, error = _recognize_label_groups(image, groups)
+        if error is not None:
+            return False, error
+        found = any(bool(group_matches) for group_matches in matches.values())
     return found, {
         "available": True,
         "texts": grouped,
         "matches": matches,
+        "crop_reread": crop_reread,
         "requirements": {"any_of": ("LEVEL", "基础")},
     }
 
 
 def _confirm_claim_all(image: Image.Image) -> tuple[bool, dict[str, Any]]:
-    grouped, matches, error = LabelRecognitionSession(image).recognize(
-        {
-            "upstream": {"region": PASS_CLAIM_ALL_REGION, "labels": ("全部获得",)},
-            "log_calibrated": {"region": PASS_CLAIM_ALL_LOG_REGION, "labels": ("全部获得",)},
-        }
-    )
+    groups = {
+        "upstream": {"region": PASS_CLAIM_ALL_REGION, "labels": ("全部获得",)},
+        "log_calibrated": {"region": PASS_CLAIM_ALL_LOG_REGION, "labels": ("全部获得",)},
+    }
+    grouped, matches, error = LabelRecognitionSession(image).recognize(groups)
     if error is not None:
         return False, error
+    crop_reread = not any(matches.values())
+    if crop_reread:
+        grouped, matches, error = _recognize_label_groups(image, groups)
+        if error is not None:
+            return False, error
     source = "upstream" if matches.get("upstream") else "log_calibrated"
     found = bool(matches.get("upstream") or matches.get("log_calibrated"))
     return found, {
         "available": True,
         "source": source if found else "none",
+        "crop_reread": crop_reread,
         "texts": grouped,
         "matches": matches,
     }
+
+
+def _claim_all_target(image: Image.Image) -> dict[str, Any]:
+    """Read an exact, confident button box; isolate the ROI when OCR merges it."""
+    groups = {"claim": {"labels": ("全部获得",)}}
+    regions = (PASS_CLAIM_ALL_LOG_REGION, PASS_CLAIM_ALL_REGION)
+
+    def in_region(entry: dict[str, Any]) -> bool:
+        cx, cy = target_center(entry, image)
+        return any(x <= cx <= x + w and y <= cy <= y + h for x, y, w, h in regions)
+
+    anchors, _ = read_controls(image, groups)
+    candidates = [entry for entry in anchors["claim"] if in_region(entry)]
+    crop_reread = not candidates
+    if crop_reread:
+        for x, y, w, h in regions:
+            left, top = round(image.width * x), round(image.height * y)
+            crop = image.crop((left, top, round(image.width * (x + w)), round(image.height * (y + h))))
+            cropped, _ = read_controls(crop, groups)
+            for entry in cropped["claim"]:
+                entry = {**entry, "box": [[px + left, py + top] for px, py in entry["box"]]}
+                cx, cy = target_center(entry, image)
+                # Overlapping ROIs may read the same native text box twice.
+                if not any(abs(cx - target_center(old, image)[0]) * image.width < 10
+                           and abs(cy - target_center(old, image)[1]) * image.height < 10
+                           for old in candidates):
+                    candidates.append(entry)
+    entry = unique_target({"claim": candidates}, "claim", image)
+    return {**entry, "crop_reread": crop_reread}
 
 
 def _confirm_pass_task_page(image: Image.Image) -> tuple[bool, dict[str, Any]]:
     """Distinguish the task page using only fixed-position text anchors."""
     has_overview, overview_details = _confirm_selected_pass_panel(image)
     has_claim, claim_details = _confirm_claim_all(image)
-    found = has_claim and not has_overview
+    found = (has_claim and not has_overview and overview_details.get("available") is True
+             and "error" not in overview_details)
     return found, {
         "available": True,
         "overview_text_found": has_overview,
@@ -203,9 +245,11 @@ def _click_logged(
     key: str,
     logger: RunLogger,
     dry_run: bool = False,
+    foreground: bool = False,
 ) -> None:
     """Compatibility wrapper around the shared annotated fixed click."""
-    click_ratio_logged(hwnd, image, point, key=key, logger=logger, dry_run=dry_run)
+    click_ratio_logged(hwnd, image, point, key=key, logger=logger, dry_run=dry_run,
+                       foreground=foreground)
 
 
 def _capture_until(
@@ -248,7 +292,16 @@ def _claim_task_rewards(
     hwnd: int, image: Image.Image, *, logger: RunLogger, label: str,
 ) -> tuple[bool, Image.Image, dict[str, Any]]:
     for attempt in range(1, 3):
-        _click_logged(hwnd, image, PASS_CLAIM_ALL_POINT, key="pass_claim_all", logger=logger)
+        if not _confirm_pass_reward_page(image)[0] or not _confirm_pass_task_page(image)[0] or _is_reward_overlay(image)[0]:
+            return False, image, {"error": "claim source task page was not confirmed"}
+        try:
+            target = _claim_all_target(image)
+        except Exception as exc:
+            return False, image, {"error": f"claim target unavailable: {exc!r}"}
+        point = target_center(target, image)
+        logger.event(action="ocr_action_target", key="pass_claim_all", attempt=attempt,
+                     target=target, point=point, input_backend="foreground" if attempt == 2 else "message")
+        _click_logged(hwnd, image, point, key="pass_claim_all", logger=logger, foreground=attempt == 2)
         found, image, details = _capture_until(
             hwnd, logger=logger, label=f"{label}-attempt-{attempt}",
             recognize=_confirm_claim_effect, required_consecutive=2)
@@ -258,7 +311,7 @@ def _claim_task_rewards(
         if attempt == 2 or not _confirm_pass_reward_page(image)[0] or not _confirm_pass_task_page(image)[0]:
             return False, image, details
         logger.event(action="retry_click", key="pass_claim_all", attempt=attempt + 1,
-                     reason="fixed pass title and task controls remained after click")
+                     reason="fresh pass task page remained unchanged; retry once with foreground input")
     raise AssertionError("bounded claim loop")
 
 
@@ -590,7 +643,7 @@ def _collect_from_pass_page(
             claim_effect, outcome, effect_details = _claim_task_rewards(
                 hwnd, task_page, logger=logger, label=f"pass-claim-result-{step:02d}")
             if not claim_effect:
-                reason = "点击“全部获得”后单步超时，固定位置文字仍存在，领取未生效"
+                reason = effect_details.get("error") or "点击“全部获得”后单步超时，固定位置文字仍存在，领取未生效"
                 logger.failure(reason)
                 return False, reason
 

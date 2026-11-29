@@ -40,11 +40,16 @@ class RewardRepairTests(unittest.TestCase):
                     patch.object(passes, "_click_logged") as click, \
                     patch.object(passes, "_capture_until", side_effect=[
                         (False, image, {}), (True, image, {"reward_overlay": True})]), \
-                    patch.object(passes, "_confirm_pass_reward_page", return_value=(same_source, {})), \
+                    patch.object(passes, "_claim_all_target", return_value={"box": [[700, 400], [800, 400], [800, 450], [700, 450]]}), \
+                    patch.object(passes, "_is_reward_overlay", return_value=(False, {})), \
+                    patch.object(passes, "_confirm_pass_reward_page", side_effect=[(True, {}), (same_source, {}), (True, {})]), \
                     patch.object(passes, "_confirm_pass_task_page", return_value=(True, {})):
                 ok, _, _ = passes._claim_task_rewards(123, image, logger=MagicMock(), label="claim")
                 self.assertEqual(ok, same_source)
                 self.assertEqual(click.call_count, 2 if same_source else 1)
+                self.assertFalse(click.call_args_list[0].kwargs["foreground"])
+                if same_source:
+                    self.assertTrue(click.call_args_list[1].kwargs["foreground"])
 
     def test_missing_button_on_unknown_page_is_not_success(self):
         with patch.object(passes, "_is_reward_overlay", return_value=(False, {})), \

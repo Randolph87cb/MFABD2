@@ -16,7 +16,7 @@ from game_text_recognition import (
     recognize_reward_overlay_labels,
 )
 from home_notifications import detect_home_reward_notification
-from win32_windowpos_click import click_client, swipe_client, swipe_client_foreground
+from win32_windowpos_click import click_client, click_client_foreground, swipe_client, swipe_client_foreground
 
 
 NormalizedRegion = tuple[float, float, float, float]
@@ -158,6 +158,7 @@ def click_ratio_logged(
     key: str,
     logger: RunLogger,
     dry_run: bool = False,
+    foreground: bool = False,
 ) -> None:
     """Click a normalized point and preserve the annotated evidence."""
     x = int(image.width * point[0])
@@ -178,9 +179,11 @@ def click_ratio_logged(
         y=y,
         dry_run=dry_run,
         screenshot=str(marked),
+        input_backend="foreground" if foreground else "message",
     )
     if not dry_run:
-        click_client(hwnd, x, y)
+        click = click_client_foreground if foreground else click_client
+        click(hwnd, x, y)
 
 
 def swipe_ratio_logged(
