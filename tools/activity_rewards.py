@@ -31,7 +31,7 @@ from game_text_recognition import (
 from home_notifications import detect_home_reward_notification, find_red_exclamation_badges
 from open_game import find_game_window
 from activity_targets import read_controls, center as target_center, unique_target, adjacent_toggle
-from reward_flow import click_ratio_logged as _click_ratio_logged, prepare_actionable_home, return_to_home, swipe_ratio_logged
+from reward_flow import click_ratio_logged as _click_ratio_logged, navigate_from_home, prepare_actionable_home, return_to_home, swipe_ratio_logged
 
 
 NormalizedRegion = tuple[float, float, float, float]
@@ -1263,51 +1263,17 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
         if not has_notification:
             return True, "skipped: home activity icon has no red exclamation"
 
-        click_ratio_logged(hwnd, image, HOME_ACTIVITY_POINT, key="home_activity", logger=logger, dry_run=dry_run)
+        opened, image, entry_details = navigate_from_home(
+            hwnd, image, HOME_ACTIVITY_POINT, key="home_activity",
+            recognize=_is_activity_page, label="activity-index-opened",
+            logger=logger, dry_run=dry_run, timeout=STEP_TIMEOUT,
+            attempts=MAX_ACTIVITY_ENTRY_CLICKS, click=click_ratio_logged,
+        )
         if dry_run:
             return True, "completed: dry-run planned activity entry; no purchase confirmation was clicked"
-
-        entry_clicks = 1
-        for attempt in range(1, MAX_ACTIVITY_ENTRY_CLICKS + 1):
-            opened, image = _wait_for_image(
-                hwnd,
-                logger=logger,
-                label=f"activity-index-opened-{attempt}",
-                predicate=lambda candidate: _is_activity_page(candidate)[0],
-            )
-            if opened:
-                break
-            still_home, retry_home_details = recognize_home_labels(image)
-            still_marked = False
-            retry_badge_details: dict[str, Any] = {"skipped": "home OCR not confirmed"}
-            if still_home:
-                still_marked, retry_badge_details = detect_home_reward_notification(image, "events")
-            logger.event(
-                action="activity_entry_retry_check",
-                attempt=attempt,
-                home=still_home,
-                home_details=retry_home_details,
-                notification=still_marked,
-                notification_details=retry_badge_details,
-            )
-            # The entry animation can temporarily cover the small notification
-            # badge.  The initial badge was already confirmed, so staying on the
-            # fixed-position home page is sufficient proof that retrying the same
-            # harmless entry click is safe.
-            if not (still_home and attempt < MAX_ACTIVITY_ENTRY_CLICKS):
-                break
-            click_ratio_logged(
-                hwnd,
-                image,
-                HOME_ACTIVITY_POINT,
-                key="home_activity_retry",
-                logger=logger,
-            )
-            entry_clicks += 1
         if not opened:
-            reason = (
-                f"点击活动 {entry_clicks} 次后，固定位置文字仍未确认活动页"
-            )
+            logger.event(action="activity_entry_failed", details=entry_details)
+            reason = "点击活动后固定位置文字仍未确认活动页；仅在新截图确认可操作主页时有限重试"
             logger.failure(reason)
             return False, reason
 
@@ -1417,20 +1383,15 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 logger.failure(retry_reason)
                 return False, retry_reason
 
-            click_ratio_logged(
-                hwnd,
-                image,
-                HOME_ACTIVITY_POINT,
-                key="home_activity_reentry",
-                logger=logger,
-            )
-            opened, image = _wait_for_image(
-                hwnd,
-                logger=logger,
+            opened, image, entry_details = navigate_from_home(
+                hwnd, image, HOME_ACTIVITY_POINT, key="home_activity_reentry",
+                recognize=_is_activity_page,
                 label=f"activity-index-reopened-{reentries + 1}",
-                predicate=lambda candidate: _is_activity_page(candidate)[0],
+                logger=logger, timeout=STEP_TIMEOUT,
+                attempts=MAX_ACTIVITY_ENTRY_CLICKS, click=click_ratio_logged,
             )
             if not opened:
+                logger.event(action="activity_reentry_failed", details=entry_details)
                 retry_reason = "主页活动红点仍存在，但重新进入活动页未成功"
                 logger.failure(retry_reason)
                 return False, retry_reason

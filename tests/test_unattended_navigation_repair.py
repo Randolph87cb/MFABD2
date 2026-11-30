@@ -59,6 +59,9 @@ class NavigationTransitionTests(unittest.TestCase):
                     label="destination", logger=MagicMock(), click=click, wait=wait)
             self.assertEqual(ok, source)
             self.assertEqual(click.call_count, 2 if source else 1)
+            if source:
+                self.assertEqual([call.kwargs["label"] for call in wait.call_args_list],
+                                 ["destination-attempt-1", "destination-attempt-2"])
 
     def test_destination_after_timeout_prevents_second_click(self):
         image = Image.new("RGB", (100, 60))

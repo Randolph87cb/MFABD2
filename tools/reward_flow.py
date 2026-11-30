@@ -12,6 +12,7 @@ from adaptive_wait import AdaptivePoll
 from free_gacha import CLICK_POINTS, RunLogger, classify_state, safe_capture_client
 from game_text_recognition import (
     LabelRecognitionSession,
+    _recognize_label_groups,
     recognize_home_labels,
     recognize_reward_overlay_labels,
 )
@@ -27,6 +28,10 @@ MAX_REWARD_DISMISS_ATTEMPTS = 2
 AD_OPTION_REGION: NormalizedRegion = (846 / 1280, 143 / 720, 142 / 1280, 36 / 720)
 AD_OPTION_LABELS = ("7天内不再显示", "7天內不再顯示", "7日期間不再觀看")
 MAX_HOME_OVERLAY_ACTIONS = 4
+REWARD_PAGE_TITLE_GROUPS = {
+    "title": {"region": (0.12, 0.015, 0.14, 0.065),
+              "labels": ("活动", "通行证", "任务", "邮件")},
+}
 
 
 def _recognize_actionable_home(image: Image.Image) -> tuple[bool, dict[str, Any]]:
@@ -36,6 +41,16 @@ def _recognize_actionable_home(image: Image.Image) -> tuple[bool, dict[str, Any]
     home_details: dict[str, Any] = {}
     if state == "real_home":
         home_found, home_details = recognize_home_labels(image)
+        if home_found:
+            # Reward screens can leave the underlying home menus readable.
+            # Isolate the foreground title instead of trusting those menus.
+            grouped, _, error = _recognize_label_groups(image, REWARD_PAGE_TITLE_GROUPS)
+            titles = grouped.get("title", [])
+            foreground = [label for label in REWARD_PAGE_TITLE_GROUPS["title"]["labels"]
+                          if any(label in "".join(text.split()) for text in titles)]
+            home_details = {**home_details, "foreground_titles": titles,
+                            "foreground_reward_pages": foreground, "title_error": error}
+            home_found = not foreground and error is None
     return state == "real_home" and home_found, {
         "state": state,
         "state_details": state_details,
@@ -322,7 +337,8 @@ def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
         if dry_run:
             return True, image, {"dry_run": True}
         ok, image, details = wait(
-            hwnd, logger=logger, label=label, recognize=destination, timeout=timeout)
+            hwnd, logger=logger, label=f"{label}-attempt-{attempt + 1}",
+            recognize=destination, timeout=timeout)
         if ok or attempt == attempts - 1:
             return ok, image, details
         # Capture again: the last poll may be stale after expensive OCR.
@@ -331,9 +347,9 @@ def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
         if ok:
             return True, image, details
         source, evidence = _recognize_actionable_home(image)
-        screenshot = logger.save_image(image, f"{key}-retry-source.png")
+        screenshot = logger.save_image(image, f"{label}-attempt-{attempt + 1}-retry-source.png")
         logger.event(action="navigation_retry_source", key=key, confirmed=source,
-                     details=evidence, screenshot=str(screenshot))
+                     attempt=attempt + 1, label=label, details=evidence, screenshot=str(screenshot))
         if not source:
             return False, image, details
     return False, image, details

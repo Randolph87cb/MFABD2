@@ -1298,6 +1298,19 @@ class ActivityFlowTests(unittest.TestCase):
         self.prepare_home = prepare_home_patch.start()
         self.addCleanup(prepare_home_patch.stop)
 
+        # Keep the existing scripted captures for action and navigation waits;
+        # the navigation retry/source gate itself remains the production code.
+        def navigation_wait(hwnd, *, logger, label, recognize, timeout):
+            found, image = activity_rewards._wait_for_image(
+                hwnd, logger=logger, label=label,
+                predicate=lambda frame: recognize(frame)[0], timeout=timeout,
+            )
+            return found, image, {}
+
+        wait_patch = patch("reward_flow.wait_for_recognition", side_effect=navigation_wait)
+        wait_patch.start()
+        self.addCleanup(wait_patch.stop)
+
     @patch("activity_rewards.safe_capture_client", side_effect=RuntimeError("boom"))
     @patch("activity_rewards.find_game_window", return_value=123)
     def test_direct_entry_exception_is_persisted(
@@ -1417,7 +1430,9 @@ class ActivityFlowTests(unittest.TestCase):
                     side_effect=[(True, {}), (False, {"reason": "temporarily occluded"})],
                 ),
                 patch("activity_rewards._wait_for_image", wait),
-                patch("activity_rewards._is_activity_page", return_value=(True, {})),
+                patch("activity_rewards._is_activity_page", side_effect=[(False, {}), (True, {})]),
+                patch("reward_flow.safe_capture_client", return_value=image),
+                patch("reward_flow._recognize_actionable_home", return_value=(True, {})),
                 patch("activity_rewards.find_red_exclamation_badges", return_value=[]),
                 patch("activity_rewards._activity_list_at_end", return_value=(True, {})),
                 patch("activity_rewards.click_ratio_logged", click),
@@ -1430,7 +1445,7 @@ class ActivityFlowTests(unittest.TestCase):
         self.assertTrue(ok, reason)
         self.assertEqual(
             [entry.kwargs["key"] for entry in click.call_args_list],
-            ["home_activity", "home_activity_retry"],
+            ["home_activity", "home_activity"],
         )
 
     def test_unchanged_list_after_swipe_is_failure_not_success(self) -> None:
@@ -1572,6 +1587,22 @@ class ActivityFlowTests(unittest.TestCase):
             [entry.kwargs["key"] for entry in click.call_args_list],
             ["home_activity", "home_activity_reentry"],
         )
+
+    def test_dropped_reentry_retries_then_rescans_before_completion(self) -> None:
+        image = Image.new("RGB", (1200, 675))
+        return_home = MagicMock(side_effect=[(False, "activity badge remains"), (True, "cleared")])
+        with patch("reward_flow.safe_capture_client", return_value=image), \
+                patch("reward_flow._recognize_actionable_home", return_value=(True, {})):
+            ok, reason, click = self._run(
+                _wait_for_image=MagicMock(side_effect=[(True, image), (False, image), (True, image)]),
+                _is_activity_page=MagicMock(side_effect=[(True, {}), (False, {}), (True, {})]),
+                _activity_list_at_end=MagicMock(return_value=(True, {})),
+                return_to_home=return_home,
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(return_home.call_count, 2)
+        self.assertEqual([entry.kwargs["key"] for entry in click.call_args_list],
+                         ["home_activity", "home_activity_reentry", "home_activity_reentry"])
 
     def test_processed_activity_uses_completed_prefix(self) -> None:
         image = Image.new("RGB", (1200, 675))
