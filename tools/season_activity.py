@@ -11,7 +11,8 @@ import numpy as np
 from chapter_collection import _crop_text, _difference, _entries, _one
 from free_gacha import RunLogger, classify_state
 from open_game import find_game_window
-from reward_flow import _recognize_actionable_home, click_ratio_logged, prepare_actionable_home, wait_for_recognition
+from reward_flow import (_recognize_actionable_home, click_ratio_logged, navigate_from_home,
+                         prepare_actionable_home, wait_for_recognition)
 
 
 LOCKED_CROPS = {
@@ -87,6 +88,38 @@ def recognize_season_home(image, *, entry=False):
         return True, {**details, "balances": tuple(int(m.group().replace(",", "")) for m in balances)}
     except Exception as exc:
         return False, {"error": repr(exc)}
+
+
+def _enter_season(hwnd, image, *, logger, key, label, recognize, balances):
+    """Retry entry once on fresh home evidence, never on an unknown page."""
+    def click_entry(hwnd, frame, point, **kwargs):
+        found, details = recognize_season_home(frame, entry=True)
+        logger.event(action="season_entry_source", found=found, details=details)
+        if not found or details["balances"] != balances:
+            raise RuntimeError("赛季入口/主页余额未确认或变化；停止输入")
+        click_ratio_logged(hwnd, frame, point, **kwargs)
+
+    ok, image, details = navigate_from_home(
+        hwnd, image, (2010 / 2304, 935 / 1296), key=key, label=label,
+        recognize=recognize, logger=logger, timeout=45, attempts=2,
+        click=click_entry, wait=wait_for_recognition)
+    if not ok:
+        still_home, source = _recognize_actionable_home(image)
+        outcome = "source_unchanged" if still_home else "destination_unverified"
+        logger.event(action="season_entry_failed", label=label, outcome=outcome,
+                     details=details, source=source)
+        reason = "最后截图仍为主页，赛季入口未打开" if still_home else "来源页已不确认，赛季目标页未确认"
+        raise RuntimeError(label + " " + reason + "；仅在新截图确认主页与入口时重试一次，不进入战斗")
+    return image, details
+
+
+def _menu_target(details, text, box):
+    left, top, right, bottom = box
+    targets = [(x, y, score) for x, y, word, score in details["texts"]
+               if word == text and left <= x <= right and top <= y <= bottom]
+    if len(targets) != 1 or not targets[0][2] >= .95:
+        raise RuntimeError(text + "当前文字目标缺失、低置信度或歧义；未进入")
+    return targets[0][:2]
 
 
 def recognize_season_page(image):
@@ -233,9 +266,10 @@ def run_season_battle_recheck(*, dry_run: bool, log_root: Path):
             raise RuntimeError("赛季入口/主页余额未确认；未输入")
         if dry_run:
             return True, "dry-run planned season eligibility audit; no input or state write"
-        click(image, (2010, 935), "season_entry")
-        image, _ = wait(page("main", entry=True), "season-main")
-        click(image, (813, 1040), "season_normal_page")
+        image, menu = _enter_season(
+            hwnd, image, logger=logger, key="season_entry", label="season-main",
+            recognize=page("main", entry=True), balances=before["balances"])
+        click(image, _menu_target(menu, "普通战斗", (748, 1120, 878, 1180)), "season_normal_page")
         image, first = wait(page("normal_locked"), "season-locked-1")
         time.sleep(2)
         image, second = wait(page("normal_locked"), "season-locked-2")
@@ -382,15 +416,13 @@ def run_mamono_preparation_recheck(*, dry_run: bool, log_root: Path):
             raise RuntimeError("魔兽复核主页入口/余额未确认；未输入")
         if dry_run:
             return True, "dry-run planned mamono preparation audit; no input"
-        click(image, 2010, 935, "mamono_season_entry")
-        image, menu = wait(recognize_mamono_menu, "mamono-practice-menu")
+        image, menu = _enter_season(
+            hwnd, image, logger=logger, key="mamono_season_entry", label="mamono-practice-menu",
+            recognize=recognize_mamono_menu, balances=before["balances"])
         # The optional practice badge is a hint, not a navigation prerequisite
         # or proof of an active period. Click only the current menu text.
-        targets = [(x, y) for x, y, text, score in menu["texts"]
-                   if text == "魔兽追踪者" and score >= .95]
-        if len(targets) != 1:
-            raise RuntimeError("魔兽追踪者当前文字目标缺失或歧义；未进入")
-        click(image, *targets[0], "mamono_entry")
+        target = _menu_target(menu, "魔兽追踪者", (1200, 1120, 1330, 1180))
+        click(image, *target, "mamono_entry")
         image, first = wait(mamono_page, "mamono-period-1")
         first_at = time.monotonic()
         time.sleep(2)

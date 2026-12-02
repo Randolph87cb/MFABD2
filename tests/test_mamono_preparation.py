@@ -81,6 +81,7 @@ class MamonoPreparationTests(unittest.TestCase):
             def wait(*args, **kwargs):
                 frame = self.frames[next(names)]
                 ok, details = kwargs["recognize"](frame)
+                label = kwargs["label"].split("-attempt-")[0]
                 if countdowns and kwargs["label"].startswith("mamono-period-"):
                     index = int(kwargs["label"][-1]) - 1
                     minutes, precision = countdowns[index]
@@ -89,8 +90,9 @@ class MamonoPreparationTests(unittest.TestCase):
                     details = {**details, "days": 1, "minutes": 1440}
                 if changed_balance and kwargs["label"] == "mamono-home-return":
                     details = {**details, "balances": (0, 0, 0)}
-                return ok and kwargs["label"] != fail, frame, details
+                return ok and label != fail, frame, details
             stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+            stack.enter_context(patch("reward_flow.safe_capture_client", return_value=self.frames["mamono-loading"]))
             result = season.run_mamono_preparation_recheck(dry_run=dry_run, log_root=Path(directory))
         return result, keys
 

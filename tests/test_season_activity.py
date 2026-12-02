@@ -257,9 +257,11 @@ class SeasonFlowTests(unittest.TestCase):
         labels = []
 
         def wait(hwnd, *, label, **kwargs):
+            label = label.split("-attempt-")[0]
             labels.append(label)
             reading = dict(READING, ap=4 if changed and label == "season-locked-2" else 5)
-            details = dict(reading=reading, balances=(1, 2, 4 if home_changed and label == "season-home" else 3))
+            details = dict(reading=reading, balances=(1, 2, 4 if home_changed and label == "season-home" else 3),
+                           texts=[(813, 1149, "普通战斗", .99)])
             if navigation:
                 details.pop("reading")
                 details["navigation_stage"] = 7 if changed and label == "season-locked-2" else 6
@@ -271,6 +273,9 @@ class SeasonFlowTests(unittest.TestCase):
                                 ("recognize_season_home", (not bad_start, {"balances": (1, 2, 3)}))):
                 stack.enter_context(patch.object(season, name, return_value=value))
             stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+            stack.enter_context(patch("reward_flow.safe_capture_client", return_value=image))
+            stack.enter_context(patch("reward_flow._recognize_actionable_home", return_value=(False, {})))
+            stack.enter_context(patch.object(season, "recognize_season_page", return_value=("unknown", {})))
             stack.enter_context(patch.object(season.time, "sleep"))
             click = stack.enter_context(patch.object(season, "click_ratio_logged"))
             result = season.run_season_battle_recheck(dry_run=dry_run, log_root=Path(directory))
@@ -329,6 +334,7 @@ class SeasonFlowTests(unittest.TestCase):
                     found, details = recognize(image)
                     return found, image, details
                 stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+                stack.enter_context(patch("reward_flow.safe_capture_client", return_value=image))
                 click = stack.enter_context(patch.object(season, "click_ratio_logged"))
                 ok, _ = season.run_season_battle_recheck(dry_run=False, log_root=Path(directory))
                 self.assertFalse(ok)
