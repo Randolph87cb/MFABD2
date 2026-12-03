@@ -38,12 +38,18 @@ class DailyRecoveryTests(unittest.TestCase):
             state = json.loads((root / "state/daily_automation.json").read_text(encoding="utf-8"))
             summary = json.loads(next(root.glob("logs/daily/*/*/summary.json")).read_text(encoding="utf-8"))
             report = completion_report(root)
+            event_path = next(root.glob("logs/daily/*/*/events.jsonl"))
+            events = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(report["errors"], summary["failures"])
         self.assertEqual(result, 2)
         self.assertEqual(calls, list(daily.CURRENT_PHASE_IDS))
         self.assertEqual(state["phases"]["arena"]["status"], "failed")
         self.assertEqual(state["phases"]["mail_rewards"]["status"], "completed")
         self.assertEqual(set(summary["failures"]), {"arena", "season_activity", "activity_rewards", "pass_rewards"})
+        phase_failures = [event for event in events
+                          if event["stage"] in summary["failures"] and event["status"] == "error"]
+        self.assertEqual(len(phase_failures), 4)
+        self.assertTrue(all("将恢复主页后继续" in event["message"] for event in phase_failures))
 
     def test_cannot_restore_home_does_not_run_next_task_or_erase_original_failure(self):
         def execute(phase, **kwargs):
@@ -89,8 +95,14 @@ class DailyRecoveryTests(unittest.TestCase):
         def execute(phase, **kwargs):
             raise daily.DailyRunError("failed")
         with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.run_offline(Path(directory), execute)
+            root = Path(directory)
+            result, calls = self.run_offline(root, execute)
+            event_path = next(root.glob("logs/daily/*/*/events.jsonl"))
+            events = [json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual((result, calls), (2, ["start"]))
+        failure = next(event for event in events if event["stage"] == "start" and event["status"] == "error")
+        self.assertIn("当前运行停止", failure["message"])
+        self.assertEqual(failure["technical_reason"], "failed")
         with tempfile.TemporaryDirectory() as directory:
             result, calls = self.run_offline(Path(directory), lambda *a, **k: "completed", force_phase="arena")
         self.assertEqual((result, calls), (0, ["arena"]))

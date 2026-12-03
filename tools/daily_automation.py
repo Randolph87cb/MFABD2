@@ -1746,10 +1746,13 @@ def run_daily(
             except Exception as exc:
                 store.mark_failed(phase_id, str(exc))
                 failures[phase_id] = str(exc)
-                master.event(phase_id, "error", "阶段失败已记录，将恢复主页后继续后续独立阶段",
+                stops_run = phase_id == "start" or force_phase is not None
+                message = ("阶段失败已记录，当前运行停止并保留现场" if stops_run
+                           else "阶段失败已记录，将恢复主页后继续后续独立阶段")
+                master.event(phase_id, "error", message,
                              technical_reason=str(exc), traceback=traceback.format_exc())
                 active_phase = None
-                if phase_id == "start" or force_phase is not None:
+                if stops_run:
                     raise
                 needs_recovery = True
                 continue
