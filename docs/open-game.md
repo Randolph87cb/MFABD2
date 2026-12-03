@@ -13,6 +13,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\open_game.ps1
 `browndust2:games/10000002?usn=0` 打开游戏并等待窗口。启动器仍在写入进度时会继续等待；
 超时或磁盘空间不足时返回失败，不直接运行游戏主程序。
 
+若本次启动器日志最后停在 `Launcher update requires administrator privileges.
+Requesting elevation...`，脚本仍保留完整的无进度等待时间，让正常更新有机会完成；
+超过时限后返回明确的 `PermissionError` 和官方日志路径，不再重复启动。
+这表示官方启动器更新仍需在交互桌面完成人工确认，不能通过放宽游戏窗口判据解决。
+更新完成后由监督器正常续跑；修复线程不启动游戏、操作提权弹窗或更改计划任务权限。
+错误识别仅查看本轮新增日志，旧日志中的错误不会因后续追加而再次生效。
+
 此脚本只打开游戏，不点击标题页、不执行每日任务、不修改每日完成状态。
 下文 `10000001` 的路径及句柄为历史验证记录，不作为当前启动配置。
 

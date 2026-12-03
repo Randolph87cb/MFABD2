@@ -88,22 +88,26 @@ def _stop_stalled_starter(process: subprocess.Popen[bytes]) -> None:
         return
 
 
-def _starter_disk_space_failure(
+def _starter_log_message(
     previous: tuple[tuple[str, int, int], ...],
     current: tuple[tuple[str, int, int], ...],
+    messages: tuple[bytes, ...],
+    *,
+    terminal: bool = False,
 ) -> Path | None:
-    """Read only changed logs; the starter stores XOR-obfuscated ANSI as hex."""
+    """Match this attempt's records in the starter's XOR-obfuscated hex log."""
     old = {name: (size, modified) for name, size, modified in previous}
-    messages = (
-        "安装磁盘空间不足".encode("gbk"),
-        b"Not enough disk space to install.",
-    )
     for name, size, modified in current:
         if old.get(name) == (size, modified):
             continue
         path = STARTER_LOG_DIR / name
         try:
-            data = bytes.fromhex(path.read_text(encoding="ascii"))
+            # A log can be appended across launches. Historical errors must not
+            # poison this attempt; keep the baseline fixed until it finishes.
+            old_size = old.get(name, (0, 0))[0]
+            with path.open("rb") as stream:
+                stream.seek(old_size if size >= old_size else 0)
+                data = bytes.fromhex(stream.read().decode("ascii"))
         except (OSError, UnicodeError, ValueError):
             # A partial write is not evidence of failure; keep waiting.
             continue
@@ -114,9 +118,32 @@ def _starter_disk_space_failure(
                     value ^ STARTER_LOG_XOR_KEY[(index + offset) % len(STARTER_LOG_XOR_KEY)]
                     for index, value in enumerate(message)
                 )
-                if encoded in data:
+                matched = data.endswith(encoded) if terminal else encoded in data
+                if matched:
                     return path
     return None
+
+
+def _starter_disk_space_failure(
+    previous: tuple[tuple[str, int, int], ...],
+    current: tuple[tuple[str, int, int], ...],
+) -> Path | None:
+    return _starter_log_message(previous, current, (
+        "安装磁盘空间不足".encode("gbk"),
+        b"Not enough disk space to install.",
+    ))
+
+
+def _starter_elevation_block(
+    previous: tuple[tuple[str, int, int], ...],
+    current: tuple[tuple[str, int, int], ...],
+) -> Path | None:
+    # Requesting elevation is normal during a successful update. It is a
+    # blocker only if it is still the final record after the stall deadline.
+    message = b"Launcher update requires administrator privileges. Requesting elevation..."
+    return _starter_log_message(previous, current, (
+        message + b"\r\r\n", message + b"\r\n",
+    ), terminal=True)
 
 
 def open_game(timeout: float = 90.0) -> int:
@@ -128,7 +155,7 @@ def open_game(timeout: float = 90.0) -> int:
         raise FileNotFoundError(f"starter not found: {STARTER}")
 
     for _attempt in range(1, STARTER_ATTEMPTS + 1):
-        log_activity = _starter_log_activity()
+        attempt_logs = log_activity = _starter_log_activity()
         process = subprocess.Popen(
             [str(STARTER), PROTOCOL_ARG],
             cwd=str(STARTER.parent),
@@ -144,7 +171,7 @@ def open_game(timeout: float = 90.0) -> int:
 
             current_log_activity = _starter_log_activity()
             if current_log_activity != log_activity:
-                failure_log = _starter_disk_space_failure(log_activity, current_log_activity)
+                failure_log = _starter_disk_space_failure(attempt_logs, current_log_activity)
                 if failure_log is not None:
                     _stop_stalled_starter(process)
                     raise OSError(
@@ -155,6 +182,15 @@ def open_game(timeout: float = 90.0) -> int:
                 log_activity = current_log_activity
                 last_activity = time.monotonic()
             elif time.monotonic() - last_activity >= timeout:
+                elevation_log = _starter_elevation_block(attempt_logs, current_log_activity)
+                if elevation_log is not None:
+                    _stop_stalled_starter(process)
+                    raise PermissionError(
+                        errno.EACCES,
+                        "official launcher update is stalled requesting administrator privileges; "
+                        "complete the official launcher update interactively before retrying "
+                        f"(log: {elevation_log})",
+                    )
                 break
             time.sleep(1)
 

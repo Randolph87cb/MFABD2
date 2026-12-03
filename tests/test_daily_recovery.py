@@ -95,6 +95,27 @@ class DailyRecoveryTests(unittest.TestCase):
             result, calls = self.run_offline(Path(directory), lambda *a, **k: "completed", force_phase="arena")
         self.assertEqual((result, calls), (0, ["arena"]))
 
+    def test_launcher_permission_block_keeps_failure_evidence_without_game_input(self):
+        error = PermissionError(13, "official launcher update is stalled requesting administrator privileges")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(daily, "find_game_window", return_value=0),
+                patch.object(daily, "open_game", side_effect=error),
+                patch.object(daily, "safe_capture_client") as capture,
+                patch.object(daily, "click_client") as click,
+            ):
+                ok, reason = daily.enter_game_logged(timeout=240, log_root=root)
+            failure = (root / "failure.txt").read_text(encoding="utf-8")
+            events = [json.loads(line) for line in (root / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(ok)
+        self.assertIn("PermissionError", reason)
+        self.assertIn(repr(error), reason)
+        self.assertEqual(failure.strip(), reason)
+        self.assertEqual(events[-1]["reason"], reason)
+        capture.assert_not_called()
+        click.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
