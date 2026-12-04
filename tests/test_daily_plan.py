@@ -92,7 +92,7 @@ class DailyPlanTests(unittest.TestCase):
         self.assertEqual(daily_claims.availability, PARTIAL)
         self.assertFalse(daily_claims.implemented)
         self.assertIn(
-            "business_management.run_business_management",
+            "daily_settlement.run_settlement_business",
             daily_claims.current_runners,
         )
         self.assertIsNotNone(daily_claims.unavailable_reason)

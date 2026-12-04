@@ -46,6 +46,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_daily_task.ps1
 
 公会相关内容按用户要求全部排除：不进入、不检查、不签到、不加入，也不作为后续开发缺口。
 
+### 每日结算迁移（2026-12-04 起）
+
+当前原日常计划暂停，由临时 08:30 开发计划逐项迁移；开发线程不运行整套日常或修改计划任务。
+新版盘点、实机证据和未验收项见 [`docs/daily-settlement-migration.md`](docs/daily-settlement-migration.md)。
+首项迁移为营业额、常客、渔笼的独立单项领取，使用 `daily_settlement.run_settlement_business`，
+旧 `run_business_management` 统一委托到同一入口。输入前保存独立意图，同日已验证或未决输入均不重放。
+天赋神药 30 的“一键进行”保持关闭；任务、活动、通行证、邮件继续保留原有每轮重查语义。
+赛季开发优先普通战斗及已有资格时的免费快速战斗，资格不足则推进其它获授权项；
+不为解锁打未通关关卡、购买体力、刷新、改队伍或增加消耗，魔兽追踪者保留只读复核。
+以上是部分迁移，尚未达到恢复原日常的验收条件。
+
 每轮运行由 `tools\daily_supervisor.py` 监督：
 
 - 登录时检测维护公告，关闭游戏和本轮启动器，等待公告结束时间后一小时再登录并续跑；

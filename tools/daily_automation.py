@@ -53,7 +53,8 @@ from quick_hunt import (  # noqa: E402
 )
 from win32_windowpos_click import click_client  # noqa: E402
 from daily_arena import run_daily_arena  # noqa: E402
-from business_management import run_business_management  # noqa: E402
+from daily_settlement import (run_settlement_business as run_business_management,
+                              recognize_settlement_page, return_from_settlement)  # noqa: E402
 from plaza_prayer import run_plaza_prayer  # noqa: E402
 from restaurant_decor import run_restaurant_decor_recheck  # noqa: E402
 from adventure_route import run_adventure_route_recheck  # noqa: E402
@@ -1073,6 +1074,12 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         step += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
+        if state != "real_home":
+            settlement_state, settlement_details = recognize_settlement_page(image)
+            if settlement_state in {"daily", "challenge"}:
+                path = logger.save_image(image, f"step-{step:03d}-settlement.png")
+                logger.event(action="settlement_recovery", details=settlement_details, screenshot=str(path))
+                return return_from_settlement(hwnd, image, logger=logger)
         if state in {"unknown", "blocking_ad_overlay", "home_overlay", "gacha_animation"}:
             cabin_state, cabin_details = recognize_cabin_navigation(image)
             if cabin_details.get("network_loading"):

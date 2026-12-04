@@ -602,70 +602,9 @@ def claim_all_regular_customer_rewards(*, dry_run: bool, log_root: Path) -> tupl
 
 
 def run_business_management(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
-    ok, reason = open_business_management(
-        dry_run=dry_run,
-        log_root=log_root / "01-entry",
-    )
-    if not ok or dry_run:
-        return ok, reason
-    ok, reason = claim_business_management_rewards(
-        dry_run=False,
-        log_root=log_root / "02-claim",
-    )
-    if not ok:
-        return False, reason
-    if reason != NO_BUSINESS_MANAGEMENT_REWARDS:
-        ok, reason = dismiss_business_management_reward(
-            dry_run=False,
-            log_root=log_root / "03-dismiss-reward",
-        )
-        if not ok:
-            return False, reason
-    ok, reason = enter_restaurant(
-        dry_run=False,
-        log_root=log_root / "04-enter-restaurant",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = open_regular_customer_rewards(
-        dry_run=False,
-        log_root=log_root / "05-regular-customer-rewards",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = open_regular_customer_note_rewards(
-        dry_run=False,
-        log_root=log_root / "06-regular-customer-notes",
-    )
-    if not ok:
-        return False, reason
-    if reason == NO_REGULAR_CUSTOMER_REWARDS:
-        return return_home_from_restaurant(
-            dry_run=False,
-            log_root=log_root / "10-return-home",
-        )
-    ok, reason = claim_all_regular_customer_rewards(
-        dry_run=False,
-        log_root=log_root / "07-claim-regular-customer-rewards",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = dismiss_regular_customer_reward(
-        dry_run=False,
-        log_root=log_root / "08-dismiss-regular-customer-reward",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = leave_regular_customer_notes(
-        dry_run=False,
-        log_root=log_root / "09-leave-regular-customer-notes",
-    )
-    if not ok:
-        return False, reason
-    return return_home_from_restaurant(
-        dry_run=False,
-        log_root=log_root / "10-return-home",
-    )
+    # Keep the public CLI routed through the same journal as the daily runner.
+    from daily_settlement import run_settlement_business
+    return run_settlement_business(dry_run=dry_run, log_root=log_root)
 
 
 def main() -> None:

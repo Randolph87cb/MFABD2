@@ -10,7 +10,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from business_management import open_business_management, enter_restaurant, return_home_from_restaurant
+from business_management import return_home_from_restaurant
+from daily_settlement import (open_daily_settlement as open_business_management,
+                              enter_settlement_restaurant as enter_restaurant)
 from free_gacha import RunLogger, classify_state, safe_capture_client
 from game_text_recognition import _ocr_engine
 from open_game import find_game_window
