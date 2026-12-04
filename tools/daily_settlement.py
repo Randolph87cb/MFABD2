@@ -1,4 +1,4 @@
-"""PC daily-settlement business rewards. Never use the 30-potion batch action."""
+"""PC daily-settlement business rewards and shared receipt guards."""
 
 from __future__ import annotations
 
@@ -34,14 +34,14 @@ def recognize_settlement_page(image):
     if image.size != (2304, 1296):
         return "unknown", {"error": "unverified client size"}
     try:
-        title = _crop_text(image, (280, 25, 545, 95), r"每日结算|挑战玩法")
+        title = _crop_text(image, (337, 25, 545, 95), r"每日结算|挑战玩法")
         if title is None:
             return "unknown", {"error": "settlement title missing"}
         if _bright(image, (203, 49, 216, 73)) < .20:
             return "unknown", {"error": "back control obscured"}
         entries = _entries(image)
         details = {"texts": entries}
-        if any(re.search(r"购买|充值|不足|取消|确认|REWARD|点击画面|拥有|指南", text)
+        if any(re.search(r"购买|充值|不足|取消|确认|REWARD|点击画面|(?<!未)拥有|指南|自动派遣|正在进行每日结算", text)
                for _, _, text, score in entries if score >= .55):
             return "unknown", {**details, "error": "overlay or unsafe dialog"}
         values = [_one(entries, pattern, box) for pattern, box in (
@@ -54,7 +54,10 @@ def recognize_settlement_page(image):
         if title.group() == "挑战玩法":
             return "challenge", {**details, "resources": resources}
         if not _one(entries, "一键进行", (1740, 1195, 1960, 1260)):
-            return "unknown", {**details, "error": "batch footer missing or obscured"}
+            from PIL import ImageOps
+            footer = ImageOps.autocontrast(image.crop((1840, 1205, 2000, 1255)).convert("L")).convert("RGB")
+            if not _crop_text(footer, (0, 0, footer.width, footer.height), "一键进行"):
+                return "unknown", {**details, "error": "batch footer missing or obscured"}
         return "daily", {**details, "resources": resources}
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
@@ -70,8 +73,13 @@ def _title(entries, item):
 def read_business_item(image, item, details):
     """Only complete rows at the demonstrated top of the list grant input."""
     entries = details["texts"]
-    if not (_one(entries, "狩猎场", (340, 130, 450, 185))
-            and _one(entries, "圣石洞穴", (350, 560, 490, 620))):
+    from PIL import ImageOps
+    def heading(text, y):
+        if _one(entries, text, (350, y - 30, 510, y + 30)):
+            return True
+        crop = ImageOps.autocontrast(image.crop((353, y - 22, 355 + 31 * len(text), y + 22)).convert("L")).convert("RGB")
+        return bool(_crop_text(crop, (0, 0, crop.width, crop.height), text))
+    if not (heading("狩猎场", 160) and heading("圣石洞穴", 592)):
         raise ValueError("business list is not at verified top")
     target = _title(entries, item)
     if target is None:
@@ -82,6 +90,10 @@ def read_business_item(image, item, details):
             return {"status": "absent"}
         raise ValueError("item missing, ambiguous or partially visible")
     _, y = target
+    if item == "regular_customers" and _one(entries, "完成", (2070, y + 25, 2165, y + 65)):
+        if not _one(entries, "常客", (300, y + 25, 390, y + 70)):
+            raise ValueError("completed customer context missing")
+        return {"status": "absent", "title_y": round(y)}
     action = "回收" if item == "fishing_basket" else "结算"
     if not _one(entries, action, (2070, y + 25, 2165, y + 65)):
         raise ValueError("single-item action missing")
@@ -202,11 +214,26 @@ def enter_settlement_restaurant(*, dry_run, log_root):
         if dry_run:
             return True, "dry-run restaurant navigation; no input"
         row = read_business_item(image, "restaurant_income", details)
-        _click(hwnd, image, (666, row["title_y"]), "settlement_restaurant_arrow", logger)
         from restaurant_decor import recognize_decor_balance
-        _wait(hwnd, logger, "settlement-restaurant", lambda frame: (
-            (reading := recognize_decor_balance(frame)[0]) is not None, {"reading": reading}))
-        return True, "restaurant entered without claiming"
+        resources = details["resources"]
+        for attempt in range(2):
+            _click(hwnd, image, (666, row["title_y"]), "settlement_restaurant_arrow" + ("_recovery" if attempt else ""), logger)
+            try:
+                _wait(hwnd, logger, "settlement-restaurant", lambda frame: (
+                    (reading := recognize_decor_balance(frame)[0]) is not None, {"reading": reading}))
+                return True, "restaurant entered without claiming"
+            except RuntimeError:
+                if attempt:
+                    raise
+                image = safe_capture_client(hwnd, logger=logger)
+                state, fresh = recognize_settlement_page(image)
+                logger.save_image(image, "restaurant-retry-source.png")
+                if state != "daily" or fresh["resources"] != resources:
+                    raise RuntimeError("restaurant destination/source unverified; no retry")
+                changed = read_business_item(image, "restaurant_income", fresh)
+                if changed.get("title_y") != row["title_y"]:
+                    raise RuntimeError("restaurant row moved; no retry")
+                row = changed
     except Exception as exc:
         logger.failure(str(exc))
         return False, str(exc)
@@ -218,8 +245,8 @@ def recognize_business_reward(image):
     try:
         entries = _entries(image)
         kinds = _one(entries, r"获得([1-9]\d?)种", (1050, 435, 1260, 480))
-        ok = (kinds is not None and bool(_one(entries, "REWARD", (1010, 365, 1300, 430)))
-              and bool(_one(entries, "点击画面即可返回。", (970, 1150, 1330, 1220))))
+        ok = (kinds is not None and bool(_one(entries, "REWARD", (1070, 365, 1300, 430)))
+              and bool(_one(entries, ".*点击画面即可返回。", (970, 1150, 1330, 1220))))
         return ok, {"kinds": int(kinds.group(1)) if kinds else None, "texts": entries}
     except Exception as exc:
         return False, {"error": repr(exc)}
@@ -236,7 +263,25 @@ def _load_record(path, day, item):
         if (not record.get("reward") or len(record.get("post", [])) != 2
                 or not all(Path(p).is_file() for p in [record["reward"], *record["post"]])):
             raise ValueError("completed settlement evidence missing")
+        if item == "batch" and record.get("mode") == "zero_price_claims":
+            if (record.get("fee") != 0 or record.get("fee_verified") is not True
+                    or len(record.get("home", [])) != 2 or len(record.get("post_business", [])) != 2
+                    or not all(Path(p).is_file() for p in [*record["home"], *record["post_business"]])):
+                raise ValueError("completed batch accounting/home evidence missing")
     return record
+
+
+def batch_covers(item):
+    """All settlement executors share unresolved-batch and coverage gates."""
+    day = game_day_key()
+    current = None
+    for path in STATE_ROOT.glob("*/batch.json"):
+        record = _load_record(path, path.parent.name, "batch")
+        if record["status"] != "completed":
+            raise RuntimeError("batch input unresolved; read-only accounting required, never replay")
+        if path.parent.name == day:
+            current = record
+    return bool(current and item in current.get("coverage", []))
 
 
 def _sample(hwnd, logger, item, label):
@@ -304,6 +349,10 @@ def run_settlement_business(*, dry_run, log_root):
     logger.event(action="start", flow="settlement_business", dry_run=dry_run)
     try:
         day = game_day_key()
+        covered = {item: batch_covers(item) for item in ITEMS}
+        if all(covered.values()):
+            from settlement_batch import run_settlement_batch
+            return run_settlement_batch(dry_run=dry_run, log_root=logger.root / "batch-receipt")
         # An unresolved dispatch does not become replayable just because 08:00 passed.
         for prior in STATE_ROOT.glob("*/*.json"):
             if prior.parent.name != day and prior.stem in ITEMS:
@@ -321,7 +370,7 @@ def run_settlement_business(*, dry_run, log_root):
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
-        if all(records.values()):
+        if all(records[item] or covered[item] for item in ITEMS):
             reason = "skipped:all business settlements already verified today"
             if dry_run:
                 reason += "; dry-run, no input"
@@ -339,7 +388,7 @@ def run_settlement_business(*, dry_run, log_root):
             return True, "dry-run business settlement; no input or journal write"
         claimed = []
         for item in ITEMS:
-            if records[item] is None and _claim_item(hwnd, logger, item, STATE_ROOT / day / (item + ".json"), day):
+            if not covered[item] and records[item] is None and _claim_item(hwnd, logger, item, STATE_ROOT / day / (item + ".json"), day):
                 claimed.append(item)
         image = safe_capture_client(hwnd, logger=logger)
         ok, reason = return_from_settlement(hwnd, image, logger=logger)

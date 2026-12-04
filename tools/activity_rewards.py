@@ -508,6 +508,12 @@ def _read_activity_card_identity(
     return _read_texts_at(image, region)
 
 
+def _visible_activity_badges(badges):
+    # Badge detection reaches the viewport edge; the card title is below it.
+    # A clipped bottom card must be scrolled into view before any card input.
+    return [badge for badge in badges if float(badge["center"][1]) + .095 <= .760]
+
+
 def recognize_activity_navigation(image: Image.Image) -> tuple[bool, dict[str, Any]]:
     """Use the fixed upper-left page title, not activity copy in the body."""
     grouped, _matches, error = _recognize_label_groups(image, {"page": CONTROL_GROUPS["page"]})
@@ -1294,8 +1300,10 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             logger.failure(reason)
             return False, reason
 
-        badges = find_red_exclamation_badges(image, ACTIVITY_LIST_BADGE_REGION)
-        logger.event(action="scan_activity_badges", cycle=cycle, count=len(badges), badges=badges)
+        all_badges = find_red_exclamation_badges(image, ACTIVITY_LIST_BADGE_REGION)
+        badges = _visible_activity_badges(all_badges)
+        logger.event(action="scan_activity_badges", cycle=cycle, count=len(badges), badges=badges,
+                     clipped=len(all_badges) - len(badges))
         if badges:
             selected, image, reason = _click_marked_activity(
                 hwnd, image, badges[0], logger=logger, dry_run=False
@@ -1324,6 +1332,8 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             continue
 
         at_end, end_details = _activity_list_at_end(image)
+        if all_badges:
+            at_end = False  # A clipped marked card still requires inspection.
         logger.event(
             action="recognize_activity_list_end",
             cycle=cycle,

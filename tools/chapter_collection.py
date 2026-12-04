@@ -104,7 +104,10 @@ def recognize_chapter_page(image):
             # accept the two recorded layouts, with heading and art shifted
             # together, and carry their verified click point to both callers.
             for dy in (0, -118):
-                if (one("剧情游戏卡20/20", (185, 480 + dy, 410, 545 + dy))
+                heading = [(x, y) for x, y, text, score in entries
+                           if 185 <= x <= 410 and 480 + dy <= y <= 545 + dy
+                           and score >= .90 and re.fullmatch("剧情游戏卡20/20", text)]
+                if (len(heading) == 1
                         and min(_difference(image, name, (230, 610 + dy, 410, 725 + dy))
                                 for name in ("chapter-card-one", "chapter-card-one-playing")) < 8):
                     return "chapter_card", {**details, "chapter_one_point": (320, 670 + dy)}

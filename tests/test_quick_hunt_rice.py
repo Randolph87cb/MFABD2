@@ -119,7 +119,7 @@ class QuickHuntRiceTests(unittest.TestCase):
         self.assertFalse(ok)
         click.assert_not_called()
 
-    def test_daily_rice_gate_runs_before_crystal_and_stops_on_failure(self):
+    def test_daily_uses_only_new_settlement_runner_and_propagates_failure(self):
         for recheck_ok in [True, False]:
             calls = []
 
@@ -131,13 +131,8 @@ class QuickHuntRiceTests(unittest.TestCase):
 
             with self.subTest(recheck_ok=recheck_ok), tempfile.TemporaryDirectory() as temporary, patch(
                 "daily_automation.ensure_home", operation("home")
-            ), patch("daily_automation.enter_quick_hunt", operation("entry")), patch(
-                "daily_automation.start_selected_quick_hunt", operation("setup")
-            ), patch("daily_automation.maximize_and_confirm_quick_hunt", operation("hunt")), patch(
-                "daily_automation.run_adventure_route_recheck", operation("route")
-            ), patch(
-                "daily_automation.run_rice_recheck", operation("rice", recheck_ok)
-            ), patch("daily_automation.run_crystal_cave_cycle", operation("crystal")):
+            ), patch("daily_automation.run_settlement_hunts", operation("settlement", recheck_ok)), patch(
+                "daily_automation.maximize_and_confirm_quick_hunt") as old_hunt:
                 root = Path(temporary)
                 master = MasterLogger(root)
                 if recheck_ok:
@@ -145,10 +140,11 @@ class QuickHuntRiceTests(unittest.TestCase):
                 else:
                     with self.assertRaises(DailyRunError):
                         _execute_daily_phase("quick_hunt", master=master, run_root=root)
-            self.assertEqual(calls, ["home", "entry", "setup", "hunt", "route", "rice"] + (["crystal"] if recheck_ok else []))
+                old_hunt.assert_not_called()
+            self.assertEqual(calls, ["home", "settlement"])
         stage = next(stage for stage in get_daily_plan("fast") if stage.id == "quick_hunt")
         self.assertEqual(stage.availability, "partial")
-        self.assertIn("quick_hunt.run_rice_recheck", stage.current_runners)
+        self.assertEqual(stage.current_runners, ("settlement_hunt.run_settlement_hunts",))
 
 
 if __name__ == "__main__":

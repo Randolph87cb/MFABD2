@@ -25,6 +25,14 @@ def _roulette_controls(size):
 
 
 class ActivityDispatchTests(unittest.TestCase):
+    def test_clipped_marked_card_is_scrolled_before_selection(self) -> None:
+        path = Path(__file__).parent / "fixtures/recognition/activity-clipped-marked-card-2304x1296.png"
+        with Image.open(path) as image:
+            badges = activity_rewards.find_red_exclamation_badges(image, activity_rewards.ACTIVITY_LIST_BADGE_REGION)
+            self.assertEqual(len(badges), 1)
+            self.assertEqual(activity_rewards._visible_activity_badges(badges), [])
+        self.assertEqual(len(activity_rewards._visible_activity_badges([{"center": (.266, .344)}])), 1)
+
     def test_activity_badge_region_covers_current_list_edge(self) -> None:
         image = Image.new("RGB", (1000, 600))
         draw = ImageDraw.Draw(image)
@@ -1279,6 +1287,28 @@ class ActivityOcrTransitionTests(unittest.TestCase):
 
 
 class ActivityFlowTests(unittest.TestCase):
+    def test_only_clipped_badge_scrolls_before_any_card_selection(self) -> None:
+        image = Image.new("RGB", (2304, 1296))
+        clipped = {"center": (.266, .747)}; visible = {"center": (.266, .344)}
+        actions = []
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("activity_rewards.find_game_window", return_value=1), \
+                patch("activity_rewards.safe_capture_client", return_value=image), \
+                patch("activity_rewards.recognize_home_labels", return_value=(False, {})), \
+                patch("activity_rewards._is_activity_page", return_value=(True, {})), \
+                patch("activity_rewards.find_red_exclamation_badges", side_effect=[[clipped], [visible], [visible], []]), \
+                patch("activity_rewards._activity_list_at_end", side_effect=[(True, {}), (False, {}), (True, {})]), \
+                patch("activity_rewards._activity_list_identity", return_value=()), \
+                patch("activity_rewards._activity_list_visual_progress", return_value=(True, {})), \
+                patch("activity_rewards.swipe_ratio_logged", side_effect=lambda *a, **k: actions.append("scroll")), \
+                patch("activity_rewards._click_marked_activity", side_effect=lambda *a, **k: (actions.append("select") or True, image, "selected")), \
+                patch("activity_rewards.recognize_activity_kind", return_value=("regular", {})), \
+                patch("activity_rewards._handle_activity", return_value=(True, image, "claimed")), \
+                patch("activity_rewards.return_to_home", return_value=(True, "home")), \
+                patch("activity_rewards.time.sleep"):
+            self.assertTrue(activity_rewards.run_activity_rewards(dry_run=False, log_root=Path(temporary))[0])
+        self.assertEqual(actions, ["scroll", "select"])
+
     def setUp(self) -> None:
         def prepare_home(
             hwnd: int, *, logger: object, dry_run: bool = False, timeout: float = 30.0

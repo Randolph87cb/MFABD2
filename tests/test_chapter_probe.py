@@ -117,6 +117,8 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "recognize_probe_home", return_value=(True, {"balance": 1216363})))
             stack.enter_context(patch.object(probe, "wait_for_recognition", side_effect=wait))
             stack.enter_context(patch.object(probe, "click_ratio_logged", side_effect=click))
+            stack.enter_context(patch.object(probe, "safe_capture_client", return_value=home))
+            stack.enter_context(patch.object(probe, "recognize_probe_map", return_value=(False, {})))
             stack.enter_context(patch.object(probe.time, "sleep"))
             result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary))
             self.assertFalse(list(Path(temporary).rglob("*.json")), "read-only flow must not write collection state")
@@ -179,6 +181,27 @@ class ProbeFlowTests(unittest.TestCase):
                     with self.assertRaises(daily.DailyRunError):
                         daily._execute_daily_phase("chapter_collection", master=daily.MasterLogger(root), run_root=root)
                 self.assertEqual(order, ["absorb", "probe"])
+
+
+class ProbeMapRecoveryTests(unittest.TestCase):
+    def test_lost_back_only_retries_once_on_fresh_same_map(self):
+        image = Image.new("RGB", (2304, 1296))
+        for source, success, expected_clicks in (((True, {"collected": 0, "limit": 3}), True, 2),
+                                                  ((True, {"collected": 1, "limit": 3}), False, 1),
+                                                  ((False, {}), False, 1),
+                                                  ((True, {"collected": 0, "limit": 3}), False, 2)):
+            with self.subTest(source=source, success=success), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(probe, "click_ratio_logged") as click, \
+                    patch.object(probe, "safe_capture_client", return_value=image), \
+                    patch.object(probe, "recognize_probe_map", return_value=source), \
+                    patch.object(probe, "wait_for_recognition", side_effect=[(False, image, {}), (success, image, {})]):
+                logger = probe.RunLogger(Path(temporary))
+                if success:
+                    probe.return_probe_map(1, image, logger=logger, expected={"collected": 0, "limit": 3})
+                else:
+                    with self.assertRaises(RuntimeError):
+                        probe.return_probe_map(1, image, logger=logger, expected={"collected": 0, "limit": 3})
+                self.assertEqual(click.call_count, expected_clicks)
 
 
 if __name__ == "__main__":

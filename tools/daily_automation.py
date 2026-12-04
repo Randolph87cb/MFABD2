@@ -55,12 +55,15 @@ from win32_windowpos_click import click_client  # noqa: E402
 from daily_arena import run_daily_arena  # noqa: E402
 from daily_settlement import (run_settlement_business as run_business_management,
                               recognize_settlement_page, return_from_settlement)  # noqa: E402
+from settlement_hunt import run_settlement_hunts  # noqa: E402
+from settlement_batch import run_settlement_batch  # noqa: E402
 from plaza_prayer import run_plaza_prayer  # noqa: E402
 from restaurant_decor import run_restaurant_decor_recheck  # noqa: E402
 from adventure_route import run_adventure_route_recheck  # noqa: E402
 from chapter_collection import run_chapter_absorb  # noqa: E402
 from chapter_probe import run_chapter_probe_recheck  # noqa: E402
 from season_activity import recognize_season_navigation, return_from_season, run_season_battle_recheck, run_mamono_preparation_recheck  # noqa: E402
+from season_quick import run_season_quick  # noqa: E402
 from weekly_cabin import run_weekly_cabin, run_weekly_cabin_second_like, run_weekly_cabin_third_like, run_weekly_cabin_fourth_like  # noqa: E402
 from weekly_cabin import recognize_cabin_navigation, return_from_cabin  # noqa: E402
 from weekly_arcade import run_weekly_arcade  # noqa: E402
@@ -1375,6 +1378,20 @@ def _phase_log_root(run_root: Path, phase_id: str) -> Path:
 
 
 def _run_free_gacha_phase(master: MasterLogger, log_root: Path) -> str:
+    from daily_settlement import batch_covers
+    if batch_covers("free_gacha"):
+        return _require_phase(master, "settlement_free_gacha",
+                              lambda *, log_root: run_settlement_batch(dry_run=False, log_root=log_root),
+                              log_root=log_root / "settlement-shared-receipt")
+    reason = _require_phase(master, "settlement_claim_batch",
+                            lambda *, log_root: run_settlement_batch(dry_run=False, log_root=log_root),
+                            log_root=log_root / "settlement-claims")
+    if batch_covers("free_gacha"):
+        return reason
+    return _run_unbatched_free_gacha_phase(master, log_root)
+
+
+def _run_unbatched_free_gacha_phase(master: MasterLogger, log_root: Path) -> str:
     _require_phase(
         master,
         "free_gacha_home",
@@ -1434,45 +1451,11 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
             lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
             log_root=log_root / "00-prepare-home",
         )
-        entry_reason = _require_phase(
-            master,
-            "quick_hunt_entry",
-            lambda *, log_root: enter_quick_hunt(
-                dry_run=False, log_root=log_root, require_notification=False
-            ),
-            log_root=log_root / "01-entry",
-        )
-        if entry_reason == "quick_hunt has no home reward notification":
-            return "skipped:quick_hunt has no home reward notification"
-        _require_phase(
-            master,
-            "hunting_ground_setup",
-            lambda *, log_root: start_selected_quick_hunt(dry_run=False, log_root=log_root),
-            log_root=log_root / "02-hunting-ground-setup",
-        )
-        _require_phase(
-            master,
-            "hunting_ground_confirm",
-            lambda *, log_root: maximize_and_confirm_quick_hunt(dry_run=False, log_root=log_root),
-            log_root=log_root / "03-hunting-ground-confirm",
-        )
-        _require_phase(
-            master,
-            "adventure_route_recheck",
-            lambda *, log_root: run_adventure_route_recheck(dry_run=False, log_root=log_root),
-            log_root=log_root / "04-adventure-route-recheck",
-        )
-        _require_phase(
-            master,
-            "rice_recheck",
-            lambda *, log_root: run_rice_recheck(dry_run=False, log_root=log_root),
-            log_root=log_root / "05-rice-recheck",
-        )
         return _require_phase(
             master,
-            "crystal_cave_cycle",
-            lambda *, log_root: run_crystal_cave_cycle(dry_run=False, log_root=log_root),
-            log_root=log_root / "06-crystal-cave-cycle",
+            "settlement_hunts",
+            lambda *, log_root: run_settlement_hunts(dry_run=False, log_root=log_root),
+            log_root=log_root / "01-settlement-hunts",
         )
     if phase_id == "free_gacha":
         return _run_free_gacha_phase(master, log_root)
@@ -1513,9 +1496,9 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
         )
         first_reason = _require_phase(
             master,
-            "season_battle_recheck",
-            lambda *, log_root: run_season_battle_recheck(dry_run=False, log_root=log_root),
-            log_root=log_root / "02-eligibility-recheck",
+            "season_normal_free_quick",
+            lambda *, log_root: run_season_quick(dry_run=False, log_root=log_root),
+            log_root=log_root / "02-normal-free-quick",
         )
         second_reason = _require_phase(
             master,

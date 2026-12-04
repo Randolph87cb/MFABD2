@@ -1,0 +1,155 @@
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import settlement_batch as b
+import daily_settlement as s
+
+FIXTURES = Path(__file__).parent / "fixtures/recognition"
+
+
+class BatchTests(unittest.TestCase):
+    def test_native_zero_price_business_scope_and_paid_preview_rejected(self):
+        for label, status in (("zero-top", "ready"), ("zero-top-after", "empty")):
+            with Image.open(FIXTURES / f"settlement-batch-{label}-2304x1296.png") as image:
+                state, details = s.recognize_settlement_page(image)
+                self.assertEqual(state, "daily")
+                self.assertEqual(s.read_business_item(image, "restaurant_income", details)["status"], status)
+                self.assertEqual(s.read_business_item(image, "fishing_basket", details)["status"], status)
+                self.assertEqual(s.read_business_item(image, "regular_customers", details)["status"], "absent")
+                b._no_hunts(details)
+        for label in ("zero-before", "zero-after"):
+            with Image.open(FIXTURES / f"settlement-batch-{label}-2304x1296.png") as image:
+                state, details = s.recognize_settlement_page(image)
+                self.assertEqual(state, "daily")
+                rows = b.read_claims(image, details)
+                self.assertEqual(rows["counts"], [0, 0, 0, 0])
+                self.assertFalse(rows["tasks"]["ready"])
+                if label == "zero-before":
+                    b.verify_footer(image, details, {})
+                else:
+                    with self.assertRaises(RuntimeError): b.verify_footer(image, details, {})
+        with Image.open(FIXTURES / "settlement-batch-before-2304x1296.png") as image:
+            state, details = s.recognize_settlement_page(image)
+            self.assertEqual(state, "daily")
+            claims = b.read_claims(image, details)
+            self.assertEqual(claims["counts"], [6, 1, 1, 1])
+            self.assertTrue(claims["tasks"]["ready"])
+            with self.assertRaisesRegex(RuntimeError, "fee"):
+                b.verify_footer(image, details, {})
+        with Image.open(FIXTURES / "settlement-batch-zero-reward-2304x1296.png") as image:
+            ok, details = s.recognize_business_reward(image)
+            self.assertTrue(ok); self.assertEqual(details["kinds"], 3)
+
+    def test_completed_and_any_day_pending_precede_navigation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(b, "STATE_ROOT", root / "state"), patch.object(b, "batch_receipt", return_value={"status": "completed"}), \
+                    patch.object(b, "find_game_window", return_value=1), patch.object(b, "safe_capture_client", return_value=Image.new("RGB", (2304, 1296))), \
+                    patch.object(b, "_recognize_actionable_home", return_value=(True, {})), patch.object(b, "_click") as click, patch.object(b, "_open") as opening:
+                self.assertTrue(b.run_settlement_batch(dry_run=False, log_root=root / "completed")[0])
+                click.assert_not_called(); opening.assert_not_called()
+            pending = root / "state/2026-12-03/batch.json"; pending.parent.mkdir(parents=True)
+            pending.write_text(json.dumps({"status": "action_pending"}), encoding="utf-8")
+            with patch.object(b, "STATE_ROOT", root / "state"), patch.object(b, "_open") as opening, patch.object(b, "_click") as click:
+                ok, reason = b.run_settlement_batch(dry_run=False, log_root=root / "pending")
+                self.assertFalse(ok); self.assertIn("unresolved", reason)
+                opening.assert_not_called(); click.assert_not_called()
+
+    def test_one_transaction_failures_keep_pending_and_never_fallback(self):
+        for failure in (None, "reward", "post", "customer", "home", "day", "fee", "prerequisite", "no-work", "exclusive"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                root = Path(temporary); image = Image.new("RGB", (2304, 1296)); evidence = root / "evidence.png"; image.save(evidence)
+                business = {k: {"status": "empty" if failure == "no-work" else "ready", "title_y": 730, "seconds": 4000} for k in s.ITEMS}
+                business["regular_customers"] = {"status": "absent"}
+                after_business = {k: {"status": "empty", "title_y": 730, "seconds": 100} for k in s.ITEMS}
+                after_business["regular_customers"] = {"status": "absent"}
+                if failure == "post": after_business["fishing_basket"]["status"] = "ready"
+                if failure == "customer": after_business["regular_customers"]["status"] = "empty"
+                details = {"resources": ("1,236,063", "0/180", "0/60")}
+                rows = {k: {"action": "完成"} for k in ("costume", "gear", "content")}
+                rows.update(counts=[0, 0, 0, 0], tasks={"ready": False})
+                top = image, details, business, str(evidence)
+                bottom = image, details, rows, str(evidence)
+                post = image, details, after_business, str(evidence)
+                samples = [top, top, bottom, bottom, post, post, bottom, bottom]
+                def wait(*args):
+                    if failure == "reward": raise RuntimeError("reward missing")
+                    return image, {"kinds": 3}
+                stack.enter_context(patch.object(b, "STATE_ROOT", root / "state"))
+                stack.enter_context(patch.object(b, "game_day_key", side_effect=["2026-12-04", "2026-12-04", "2026-12-05"] if failure == "day" else None, return_value="2026-12-04"))
+                for name, value in (("find_game_window", 1), ("_open", (image, details)), ("_sample", None), ("return_from_settlement", (True, "home")), ("_home", None)):
+                    if name == "_sample": stack.enter_context(patch.object(b, name, side_effect=samples))
+                    elif name == "_home":
+                        before = image, (191646, 121903163, 1236063), str(evidence)
+                        after = image, (191646, 121908143, 1236062 if failure == "home" else 1236063), str(evidence)
+                        stack.enter_context(patch.object(b, name, side_effect=[before, after, after]))
+                    else: stack.enter_context(patch.object(b, name, return_value=value))
+                for name in ("_top", "_bottom"): stack.enter_context(patch.object(b, name))
+                stack.enter_context(patch.object(b, "_no_hunts", side_effect=RuntimeError("hunts not exhausted") if failure == "prerequisite" else None))
+                stack.enter_context(patch.object(b, "verify_footer", side_effect=RuntimeError("unknown fee") if failure == "fee" else None))
+                stack.enter_context(patch.object(b, "_wait", side_effect=wait))
+                click = stack.enter_context(patch.object(b, "_click"))
+                if failure == "exclusive": stack.enter_context(patch.object(b, "_write_record", side_effect=FileExistsError("exclusive conflict")))
+                ok, _ = b.run_settlement_batch(dry_run=False, log_root=root / "first")
+                self.assertEqual(ok, failure in (None, "fee", "prerequisite", "no-work"))
+                path = root / "state/2026-12-04/batch.json"
+                if failure in ("fee", "prerequisite", "no-work", "exclusive"):
+                    self.assertFalse(path.exists()); click.assert_not_called()
+                else:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(record["status"], "completed" if failure is None else "action_pending")
+                    self.assertEqual([c.args[3] for c in click.call_args_list].count("daily_batch_once"), 0 if failure == "day" else 1)
+                    if failure:
+                        click.reset_mock(); self.assertFalse(b.run_settlement_batch(dry_run=False, log_root=root / "retry")[0]); click.assert_not_called()
+
+    def test_partial_business_coverage_does_not_skip_other_items(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(s, "STATE_ROOT", Path(temporary) / "state"), \
+                patch.object(s, "batch_covers", side_effect=lambda item: item == "regular_customers"), \
+                patch.object(s, "_load_record", return_value=None), patch.object(s, "find_game_window", return_value=1), \
+                patch.object(s, "_open"), patch.object(s, "_claim_item", return_value=True) as claim, \
+                patch.object(s, "safe_capture_client", return_value=Image.new("RGB", (2304, 1296))), \
+                patch.object(s, "return_from_settlement", return_value=(True, "home")):
+            self.assertTrue(s.run_settlement_business(dry_run=False, log_root=Path(temporary) / "partial")[0])
+            self.assertEqual([c.args[2] for c in claim.call_args_list], ["restaurant_income", "fishing_basket"])
+
+    def test_public_free_gacha_and_prayer_cannot_bypass_pending_batch(self):
+        import free_gacha
+        import plaza_prayer
+        with tempfile.TemporaryDirectory() as temporary, patch.object(s, "batch_covers", side_effect=RuntimeError("batch input unresolved")), \
+                patch.object(free_gacha, "find_game_window", return_value=1), patch.object(free_gacha, "safe_capture_client") as capture, \
+                patch.object(plaza_prayer, "find_game_window") as prayer_window:
+            result = free_gacha.run_free_gacha(targets=["costume", "gear"], timeout=5, interval=0,
+                                              dry_run=False, test_mode=False, log_root=Path(temporary) / "gacha")
+            self.assertEqual(result.state, "unknown"); self.assertIn("unresolved", result.reason)
+            self.assertFalse(plaza_prayer.run_plaza_prayer(dry_run=False, log_root=Path(temporary) / "prayer")[0])
+            capture.assert_not_called(); prayer_window.assert_not_called()
+
+    def test_shared_receipt_blocks_single_routes_and_formal_fallback_is_pre_intent_only(self):
+        import daily_automation as daily
+        import settlement_hunt as hunt
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "2026-12-03/batch.json"; path.parent.mkdir()
+            path.write_text(json.dumps(dict(version=1, game_day="2026-12-03", item="batch", status="action_pending")), encoding="utf-8")
+            with patch.object(s, "STATE_ROOT", root), patch.object(hunt, "_click") as click:
+                with self.assertRaisesRegex(RuntimeError, "unresolved"):
+                    hunt.run_hunt_item(1, hunt.RunLogger(root / "hunt"), "hunting_ground", "2026-12-04")
+                self.assertFalse(s.run_settlement_business(dry_run=False, log_root=root / "business")[0]); click.assert_not_called()
+            master = daily.MasterLogger(root / "master")
+            with patch("daily_settlement.batch_covers", side_effect=[False, False]), patch.object(daily, "run_settlement_batch", return_value=(True, "skipped:fee")), \
+                    patch.object(daily, "_run_unbatched_free_gacha_phase", return_value="legacy-free") as legacy:
+                self.assertEqual(daily._run_free_gacha_phase(master, root / "formal"), "legacy-free"); legacy.assert_called_once()
+            with patch("daily_settlement.batch_covers", return_value=False), patch.object(daily, "run_settlement_batch", return_value=(False, "pending")), \
+                    patch.object(daily, "_run_unbatched_free_gacha_phase") as legacy:
+                with self.assertRaises(Exception): daily._run_free_gacha_phase(master, root / "failed")
+                legacy.assert_not_called()
+
+
+if __name__ == "__main__": unittest.main()

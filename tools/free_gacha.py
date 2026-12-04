@@ -1476,6 +1476,15 @@ def run_free_gacha(
         dry_run=dry_run,
         test_mode=test_mode,
     )
+    try:
+        from daily_settlement import batch_covers
+        if batch_covers("free_gacha"):
+            from settlement_batch import run_settlement_batch
+            ok, reason = run_settlement_batch(dry_run=dry_run, log_root=log_root / "batch-receipt")
+            return ActionResult("real_home" if ok else "unknown", "stop", reason)
+    except Exception as exc:
+        logger.failure(str(exc))
+        return ActionResult("unknown", "stop", str(exc))
     if not hwnd:
         reason = "game window not found"
         logger.event(action="stop", result="error", reason=reason)

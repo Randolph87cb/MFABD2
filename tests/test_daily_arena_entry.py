@@ -473,82 +473,17 @@ class BattlefieldRestaurantRouteTests(unittest.TestCase):
             ["reward_overlay_dismiss", "arena_pool"],
         )
 
-    def test_full_arena_accepts_delayed_season_reward_before_pool(self) -> None:
-        image = Image.new("RGB", (2000, 1000))
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("daily_arena.enter_battlefield", return_value=(True, "entered battlefield")),
-            patch("daily_arena.find_game_window", return_value=123),
-            patch("daily_arena.safe_capture_client", return_value=image),
-            patch(
-                "daily_arena.classify_state",
-                side_effect=[("arena_cartridge_bar", {}), ("reward_overlay", {})],
-            ),
-            patch(
-                "daily_arena.enter_arena_from_plaza",
-                return_value=(True, "arena lobby reached"),
-            ),
-            patch(
-                "daily_arena.enter_battle_prep",
-                return_value=(True, "entered battle prep"),
-            ) as enter_pool,
-            patch("daily_arena.open_auto_battle", return_value=(True, "opened auto battle")),
-            patch(
-                "daily_arena.maximize_and_start_auto_battle",
-                return_value=(True, "started auto battle"),
-            ),
-            patch(
-                "daily_arena.wait_and_close_repeat_result",
-                return_value=(True, "closed repeat result"),
-            ),
-            patch("daily_arena.leave_arena_victory", return_value=(True, "left arena")),
-            patch(
-                "daily_arena.confirm_optional_rank_change",
-                return_value=(True, "rank confirmed"),
-            ),
-        ):
-            ok, reason = run_daily_arena(dry_run=False, log_root=Path(temporary))
+    def test_full_arena_delegates_to_journaled_settlement_runner(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("settlement_arena.run_settlement_arena", return_value=(True, "verified")) as current, patch("daily_arena.enter_battlefield") as legacy:
+            root = Path(temporary)
+            self.assertEqual(run_daily_arena(dry_run=False, log_root=root), (True, "verified"))
+            current.assert_called_once_with(dry_run=False, log_root=root)
+            legacy.assert_not_called()
 
-        self.assertTrue(ok)
-        self.assertEqual(reason, "rank confirmed")
-        enter_pool.assert_called_once()
-
-    def test_full_arena_skips_pool_when_already_at_battle_preparation(self) -> None:
-        image = Image.new("RGB", (2000, 1000))
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("daily_arena.enter_battlefield", return_value=(True, "entered battlefield")),
-            patch("daily_arena.find_game_window", return_value=123),
-            patch("daily_arena.safe_capture_client", return_value=image),
-            patch(
-                "daily_arena.classify_state",
-                side_effect=[("arena_cartridge_bar", {}), ("arena_battle_prep", {})],
-            ),
-            patch(
-                "daily_arena.enter_arena_from_plaza",
-                return_value=(True, "battle preparation reached directly"),
-            ),
-            patch("daily_arena.enter_battle_prep") as enter_battle_prep,
-            patch("daily_arena.open_auto_battle", return_value=(True, "opened auto battle")),
-            patch(
-                "daily_arena.maximize_and_start_auto_battle",
-                return_value=(True, "started auto battle"),
-            ),
-            patch(
-                "daily_arena.wait_and_close_repeat_result",
-                return_value=(True, "closed repeat result"),
-            ),
-            patch("daily_arena.leave_arena_victory", return_value=(True, "left arena")),
-            patch(
-                "daily_arena.confirm_optional_rank_change",
-                return_value=(True, "rank confirmed"),
-            ),
-        ):
-            ok, reason = run_daily_arena(dry_run=False, log_root=Path(temporary))
-
-        self.assertTrue(ok)
-        self.assertEqual(reason, "rank confirmed")
-        enter_battle_prep.assert_not_called()
+    def test_full_arena_propagates_unresolved_without_legacy_retry(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("settlement_arena.run_settlement_arena", return_value=(False, "pending")), patch("daily_arena.enter_battlefield") as legacy:
+            self.assertEqual(run_daily_arena(dry_run=False, log_root=Path(temporary)), (False, "pending"))
+            legacy.assert_not_called()
 
 
 class ArenaAutoBattleSafetyTests(unittest.TestCase):
@@ -594,61 +529,16 @@ class ArenaAutoBattleSafetyTests(unittest.TestCase):
         self.assertEqual(click_ratio.call_count, 1)
         self.assertEqual(click_ratio.call_args.args[2], "arena_free_only")
 
-    @patch("daily_arena.click_with_fixed_retry")
-    @patch("daily_arena._ensure_free_only", autospec=True)
-    @patch("daily_arena._auto_battle_count", return_value=1)
-    @patch("daily_arena.classify_state", return_value=("arena_auto_battle_dialog", {}))
-    @patch("daily_arena.safe_capture_client")
-    @patch("daily_arena.find_game_window", return_value=123)
-    def test_auto_start_keeps_one_battle_and_never_clicks_max(
-        self,
-        _find_window: MagicMock,
-        capture_client: MagicMock,
-        _classify: MagicMock,
-        _count: MagicMock,
-        ensure_free_only: MagicMock,
-        click_with_retry: MagicMock,
-    ) -> None:
-        dialog_image = Image.new("RGB", (2000, 1000))
-        capture_client.return_value = dialog_image
-        ensure_free_only.return_value = (True, dialog_image, "free-only mode enabled")
-        click_with_retry.return_value = (True, "unknown", dialog_image, "battle started")
+    def test_legacy_auto_start_is_closed_even_with_free_single_count(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("daily_arena.click_with_fixed_retry") as click, patch("daily_arena._ensure_free_only") as toggle:
+            ok, reason = maximize_and_start_auto_battle(dry_run=False, log_root=Path(temporary))
+            self.assertFalse(ok); self.assertIn("disabled", reason)
+            click.assert_not_called(); toggle.assert_not_called()
 
-        with tempfile.TemporaryDirectory() as temporary:
-            ok, reason = maximize_and_start_auto_battle(
-                dry_run=False,
-                log_root=Path(temporary),
-            )
-
-        self.assertTrue(ok)
-        self.assertIn("selected_count=1", reason)
-        self.assertEqual(click_with_retry.call_args.args[2], "arena_auto_start")
-
-    @patch("daily_arena.click_with_fixed_retry")
-    @patch("daily_arena._ensure_free_only", autospec=True)
-    @patch("daily_arena._auto_battle_count", return_value=193)
-    @patch("daily_arena.classify_state", return_value=("arena_auto_battle_dialog", {}))
-    @patch("daily_arena.safe_capture_client", return_value=Image.new("RGB", (2000, 1000)))
-    @patch("daily_arena.find_game_window", return_value=123)
-    def test_auto_start_refuses_more_than_one_battle(
-        self,
-        _find_window: MagicMock,
-        _capture_client: MagicMock,
-        _classify: MagicMock,
-        _count: MagicMock,
-        ensure_free_only: MagicMock,
-        click_with_retry: MagicMock,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            ok, reason = maximize_and_start_auto_battle(
-                dry_run=False,
-                log_root=Path(temporary),
-            )
-
-        self.assertFalse(ok)
-        self.assertIn("unsafe arena auto-battle count: 193", reason)
-        ensure_free_only.assert_not_called()
-        click_with_retry.assert_not_called()
+    def test_legacy_auto_start_dry_run_does_not_reenable_input(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("daily_arena.click_with_fixed_retry") as click:
+            ok, reason = maximize_and_start_auto_battle(dry_run=True, log_root=Path(temporary))
+            self.assertFalse(ok); self.assertIn("disabled", reason); click.assert_not_called()
 
 
 class ArenaManualExitTests(unittest.TestCase):

@@ -177,6 +177,7 @@ class PositionedTextRecognitionTests(unittest.TestCase):
     @patch("free_gacha.classify_state", return_value=("real_home", {}))
     @patch("free_gacha.safe_capture_client", return_value=Image.new("RGB", (2000, 1000)))
     @patch("free_gacha.find_game_window", return_value=123)
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_free_gacha_does_not_open_without_a_home_badge(
         self,
         _find_game_window: MagicMock,
@@ -1177,6 +1178,7 @@ class DailyAutomationStateTests(unittest.TestCase):
 
 
 class DailyAutomationEntryRecognitionTests(unittest.TestCase):
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_gacha_entry_retries_despite_home_animation_and_remains_bounded(self) -> None:
         for after_first, after_second, expected_clicks, expected_reason in (
             ("real_home", "gacha_page", 2, "all requested free gacha targets completed"),
@@ -1512,6 +1514,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
                     self.assertEqual(state, "gacha_animation")
 
     @patch("builtins.print")
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_blacksmith_animation_reaches_result_and_completes_gear_target(
         self,
         _print: MagicMock,
@@ -2260,46 +2263,12 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         self.assertEqual(click_ratio.call_args_list[0].args[2], "battlefield_cartridge")
         self.assertEqual(click_ratio.call_args_list[1].args[2], "cartridge_first_gameplay")
 
-    @patch("daily_arena.confirm_optional_rank_change", return_value=(True, "done"))
-    @patch("daily_arena.leave_arena_victory", return_value=(True, "left arena"))
-    @patch("daily_arena.wait_and_close_repeat_result", return_value=(True, "closed result"))
-    @patch("daily_arena.maximize_and_start_auto_battle", return_value=(True, "started battle"))
-    @patch("daily_arena.open_auto_battle", return_value=(True, "opened auto battle"))
-    @patch("daily_arena.enter_battle_prep", return_value=(True, "entered battle prep"))
-    @patch("daily_arena.enter_arena_from_plaza", return_value=(True, "entered arena"))
-    @patch("daily_arena.is_returnable_battlefield", return_value=True)
-    @patch("daily_arena.classify_state")
-    @patch("daily_arena.safe_capture_client", return_value=Image.new("RGB", (80, 45)))
-    @patch("daily_arena.find_game_window", return_value=123)
-    @patch("daily_arena.enter_battlefield", return_value=(True, "entered battlefield"))
-    def test_daily_arena_routes_a_returnable_story_scene_to_quick_cartridge(
-        self,
-        _enter_battlefield: MagicMock,
-        _find_window: MagicMock,
-        _capture_client: MagicMock,
-        classify: MagicMock,
-        is_returnable: MagicMock,
-        enter_arena: MagicMock,
-        enter_battle_prep: MagicMock,
-        _open_auto_battle: MagicMock,
-        _start_auto_battle: MagicMock,
-        _close_result: MagicMock,
-        _leave_arena: MagicMock,
-        _confirm_rank: MagicMock,
-    ) -> None:
-        classify.side_effect = [("unknown", {}), ("arena_battle_prep", {})]
-
-        with tempfile.TemporaryDirectory() as temporary:
-            ok, reason = run_daily_arena(
-                dry_run=False,
-                log_root=Path(temporary),
-            )
-
-        self.assertTrue(ok)
-        self.assertEqual(reason, "done")
-        is_returnable.assert_called_once()
-        enter_arena.assert_called_once()
-        enter_battle_prep.assert_not_called()
+    def test_daily_arena_uses_only_new_settlement_route(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("settlement_arena.run_settlement_arena", return_value=(True, "new receipt")) as current, patch("daily_arena.enter_arena_from_plaza") as legacy:
+            root = Path(temporary)
+            self.assertEqual(run_daily_arena(dry_run=False, log_root=root), (True, "new receipt"))
+            current.assert_called_once_with(dry_run=False, log_root=root)
+            legacy.assert_not_called()
 
     @patch("builtins.print")
     def test_arena_pool_loading_transition_waits_for_battle_prep(
@@ -3248,6 +3217,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         self.assertGreater(clock[0], 5.0)
 
     @patch("builtins.print")
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_free_gacha_timeout_tracks_progress_not_total_duration(
         self,
         _print: MagicMock,
@@ -3309,6 +3279,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         self.assertEqual(result.reason, "all requested free gacha targets completed")
         self.assertGreater(clock[0], 5.0)
 
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_used_free_gacha_target_is_skipped_without_clicking_paid_draw(self) -> None:
         image = Image.new("RGB", (2000, 1000))
 
@@ -3584,6 +3555,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         self.assertFalse(is_free_gacha_confirm_transition("confirm_free_gacha"))
 
     @patch("builtins.print")
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_free_gacha_confirmation_waits_through_unknown_transition(
         self,
         _print: MagicMock,
@@ -3629,6 +3601,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         self.assertTrue(confirm_call.kwargs["wait_on_unknown_transition"])
 
     @patch("builtins.print")
+    @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_free_gacha_skips_animation_found_after_confirmation_transition(
         self,
         _print: MagicMock,

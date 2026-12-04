@@ -151,7 +151,7 @@ class ChapterRecognitionTests(unittest.TestCase):
         image = load("chapter-collection-playing")
         heading = next(entry for entry in original if entry[2] == "剧情游戏卡20/20")
         for entries in ([entry for entry in original if entry != heading], original + [heading],
-                        [(x, y, text, .94 if text == heading[2] else score) for x, y, text, score in original],
+                        [(x, y, text, .89 if text == heading[2] else score) for x, y, text, score in original],
                         original + [(1200, 600, "确认", .99)]):
             with self.subTest(entries=entries), patch.object(chapter, "_entries", return_value=entries):
                 self.assertNotEqual(chapter.recognize_chapter_page(image)[0], "chapter_card")
@@ -226,7 +226,7 @@ class ChapterScrolledCardTests(unittest.TestCase):
         heading = next(e for e in entries if e[2] == "剧情游戏卡20/20")
         for changed in (
             [e for e in entries if e != heading], entries + [heading],
-            [(*e[:3], .94) if e == heading else e for e in entries],
+            [(*e[:3], .89) if e == heading else e for e in entries],
             [(*e[:3], float("nan")) if e == heading else e for e in entries],
             [(e[0], e[1] + 118, e[2], e[3]) if e == heading else e for e in entries],
             entries + [(1200, 600, "确认", .99)],
@@ -241,6 +241,16 @@ class ChapterScrolledCardTests(unittest.TestCase):
             with patch.object(chapter, "_entries", return_value=entries):
                 self.assertNotEqual(chapter.recognize_chapter_page(candidate)[0], "chapter_card")
         self.assertEqual(chapter.recognize_chapter_page(image.resize((1280, 720)))[0], "unknown")
+
+
+class ChapterNewCardHeadingTests(unittest.TestCase):
+    def test_new_card_heading_navigation_keeps_exact_art(self):
+        image = load("chapter-card-heading-new-2304x1296")
+        state, details = chapter.recognize_chapter_page(image)
+        self.assertEqual(state, "chapter_card")
+        self.assertEqual(details["chapter_one_point"], (320, 670))
+        image.paste((20, 20, 20), (230, 610, 410, 725))
+        self.assertEqual(chapter.recognize_chapter_page(image)[0], "collection")
 
 
 class ChapterHourlyCooldownTests(unittest.TestCase):

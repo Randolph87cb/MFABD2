@@ -116,15 +116,10 @@ _STAGES = (
         id="quick_hunt",
         name="快速狩猎扫荡",
         availability=PARTIAL,
-        unavailable_reason="现有流程覆盖狩猎场、金币冒险航线设置只读复核、米饭余额只读复核和圣石洞穴，尚未覆盖冒险航线扫荡、米饭分配与剩余米饭续打。",
+        unavailable_reason="新版每日结算执行已解锁狩猎场及圣石洞穴的免费MAX，金币/史莱姆保持0次；独立意图、精确免费资源扣减及耗尽验证。尚未覆盖冒险航线扫荡、米饭分配与剩余米饭续打。",
         safety_gate="仅使用已解锁目标和每日免费次数；无红点时必须可安全跳过。",
         current_runners=(
-            "quick_hunt.enter_quick_hunt",
-            "quick_hunt.start_selected_quick_hunt",
-            "quick_hunt.maximize_and_confirm_quick_hunt",
-            "adventure_route.run_adventure_route_recheck",
-            "quick_hunt.run_rice_recheck",
-            "quick_hunt.run_crystal_cave_cycle",
+            "settlement_hunt.run_settlement_hunts",
         ),
     ),
     _StageDefinition(
@@ -139,8 +134,8 @@ _STAGES = (
         name="免费抽卡",
         availability=IMPLEMENTED,
         unavailable_reason=None,
-        safety_gate="仅允许角色与装备的免费抽取；无免费标记时不得点击付费抽取。",
-        current_runners=("free_gacha.run_free_gacha",),
+        safety_gate="优先已验证零费用合并领取，战斗全部完成且价格栏明确为空；费用不明只在未输入前保留原免费入口，任何批次未决禁止回退。",
+        current_runners=("daily_automation._run_free_gacha_phase", "settlement_batch.run_settlement_batch"),
     ),
     _StageDefinition(
         id="chapter_collection",
@@ -156,15 +151,15 @@ _STAGES = (
         availability=IMPLEMENTED,
         unavailable_reason=None,
         safety_gate="仅消耗可识别的免费竞技场次数，并必须验证战斗结算或可安全退出状态。",
-        current_runners=("daily_arena.run_daily_arena",),
+        current_runners=("settlement_arena.run_settlement_arena",),
     ),
     _StageDefinition(
         id="season_activity",
         name="赛季活动快速战斗",
         availability=PARTIAL,
-        unavailable_reason="现有流程只读复核普通战斗资格、魔兽时期及准备期三队锁定并安全返回；正式期只跳过不适用的准备期检查，尚未实现赛季快速战斗或魔兽正式战斗。",
+        unavailable_reason="现有流程覆盖已三星普通5的免费AP快速战斗，未解锁/免费AP耗尽安全返回；魔兽时期及准备期三队锁定仍只读，普通未通关解锁和魔兽正式战斗不启用。",
         safety_gate="仅能执行已解锁的免费战斗，禁止购买体力、刷新次数或自动消耗付费货币。",
-        current_runners=("season_activity.run_season_battle_recheck", "season_activity.run_mamono_preparation_recheck"),
+        current_runners=("season_quick.run_season_quick", "season_activity.run_mamono_preparation_recheck"),
     ),
     _StageDefinition(
         id="weekly",
@@ -186,7 +181,7 @@ _STAGES = (
         name="日常任务领取",
         availability=PARTIAL,
         unavailable_reason=(
-            "现有流程以每日结算单项领取营业额、常客和渔笼（独立同日去重），并覆盖装饰币余额及每日额度只读复核、广场每日祈求，"
+            "现有流程优先零费用批次覆盖营业额、常客、渔笼及玩法已得奖励，组件共享回执去重；单项保留独立意图，并覆盖装饰币余额及每日额度只读复核、广场每日祈求，"
             "尚未覆盖装饰币拾取及餐馆升级等日常；公会相关内容按用户要求排除，不作为缺口。"
         ),
         safety_gate="只有所有日常领取子项均可验证完成或安全跳过后，才能标记为已实现。",

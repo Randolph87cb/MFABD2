@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import chapter_collection as chapter
-from free_gacha import RunLogger
+from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, click_ratio_logged, prepare_actionable_home, wait_for_recognition
 
@@ -79,6 +79,27 @@ def recognize_probe_home(image):
         return bool(balance), {**details, "balance": int(balance.group().replace(",", "")) if balance else None}
     except Exception as exc:
         return False, {"error": repr(exc)}
+
+
+def return_probe_map(hwnd, image, *, logger, expected):
+    """One bounded navigation recovery only on a fresh identical safe map."""
+    for attempt in range(2):
+        click_ratio_logged(hwnd, image, (208 / 2304, 60 / 1296),
+                           key="probe_verify_map_back" if attempt == 0 else "probe_verify_map_back_recovery", logger=logger)
+        ok, image, details = wait_for_recognition(hwnd, logger=logger, label="probe-final-field",
+                                                recognize=recognize_probe_return_field, timeout=30)
+        if ok:
+            return image, details
+        if attempt:
+            break
+        image = safe_capture_client(hwnd, logger=logger)
+        found, source = recognize_probe_map(image)
+        screenshot = str(logger.save_image(image, "probe-map-retry-source.png"))
+        same = found and all(source.get(k) == expected.get(k) for k in ("collected", "limit"))
+        logger.event(action="probe_map_retry_source", confirmed=same, details=source, screenshot=screenshot)
+        if not same:
+            break
+    raise RuntimeError("probe-final-field unverified; no further input")
 
 
 def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
@@ -157,8 +178,7 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
         image, after = two(recognize_probe_map, "probe-map-after", ("collected", "limit"))
         if any(before[key] != after[key] for key in ("collected", "limit")):
             stop("探查采集计数发生变化，不记只读完成")
-        click(image, (208, 60), "probe_verify_map_back")
-        image, _ = wait(recognize_probe_return_field, "probe-final-field")
+        image, _ = return_probe_map(hwnd, image, logger=logger, expected=after)
         click(image, (2008, 1214), "probe_restore_tab_one")
         image, _ = wait(recognize_probe_return_field, "probe-tab-one")
         click(image, (2157, 68), "probe_return_home")

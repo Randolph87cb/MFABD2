@@ -173,6 +173,17 @@ def recognize_season_navigation(image):
         return state, details
     if image.size != (2304, 1296) or "texts" not in details:
         return "unknown", details
+    # A cleared normal stage has a quick-battle control. This grants only its
+    # bright back navigation; the quick dialog and spending remain separate.
+    entries = details["texts"]
+    stage = _one(entries, r"普通战斗([1-9]\d*)", (1070, 135, 1260, 200))
+    if (stage and _one(entries, "普通战斗", (340, 30, 490, 90))
+            and _one(entries, "快速战斗", (1240, 1150, 1480, 1230))
+            and _one(entries, "通关奖励", (910, 280, 1080, 340))
+            and float(np.mean(np.min(np.asarray(image.convert("RGB"))[49:73, 203:216], axis=2) > 210)) > .20
+            and not any(re.search(r"购买|充值|补充|不足|确认|取消|是否", text)
+                        for _, _, text, score in entries if score >= .55)):
+        return "normal_selection", {"texts": entries, "navigation_stage": int(stage.group(1)), "navigation_only": True}
     # An unsafe overlay or hidden back arrow must not be bypassed by this fallback.
     if details.get("error") != "unverified season or eligibility":
         return "unknown", details

@@ -91,6 +91,14 @@ def run_plaza_prayer(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     """Enter the verified square, send at most one prayer, verify, and leave."""
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="plaza_prayer", dry_run=dry_run)
+    try:
+        from daily_settlement import batch_covers
+        if batch_covers("plaza_prayer"):
+            from settlement_batch import run_settlement_batch
+            return run_settlement_batch(dry_run=dry_run, log_root=log_root / "batch-receipt")
+    except Exception as exc:
+        logger.failure(str(exc))
+        return False, str(exc)
     hwnd = find_game_window()
     if not hwnd:
         logger.failure("game window not found")

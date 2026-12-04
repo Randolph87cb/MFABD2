@@ -692,62 +692,9 @@ def _ensure_free_only(
 
 def maximize_and_start_auto_battle(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     logger = RunLogger(log_root, annotate_clicks=True)
-    logger.event(action="start", flow="daily_arena_maximize_and_start", dry_run=dry_run)
-    hwnd = find_game_window()
-    if not hwnd:
-        reason = "game window not found"
-        logger.failure(reason)
-        return False, reason
-
-    image = safe_capture_client(hwnd, logger=logger)
-    state, details = classify_state(image)
-    image_path = logger.save_image(image, f"step-001-before-{state}.png")
-    logger.event(action="classify", state=state, details=details, screenshot=str(image_path))
-    if state != "arena_auto_battle_dialog":
-        reason = f"arena auto start requires arena_auto_battle_dialog; current state={state}"
-        logger.failure(reason)
-        return False, reason
-
-    selected_count = _auto_battle_count(image)
-    if selected_count != 1:
-        reason = f"unsafe arena auto-battle count: {selected_count}; expected exactly 1"
-        logger.failure(reason)
-        logger.event(action="stop", result="error", reason=reason)
-        return False, reason
-
-    ok, safe_image, reason = _ensure_free_only(
-        hwnd,
-        image,
-        logger,
-        dry_run=dry_run,
-    )
-    if not ok:
-        logger.failure(reason)
-        logger.event(action="stop", result="error", reason=reason)
-        return False, reason
-
-    selected_count = _auto_battle_count(safe_image)
-    if selected_count != 1:
-        reason = f"unsafe arena auto-battle count after free-only toggle: {selected_count}"
-        logger.failure(reason)
-        logger.event(action="stop", result="error", reason=reason)
-        return False, reason
-
-    ok, next_state, _next_image, reason = click_with_fixed_retry(
-        hwnd,
-        safe_image,
-        "arena_auto_start",
-        verify=lambda candidate, _image: candidate != "arena_auto_battle_dialog",
-        description="start 10x arena auto battle",
-        dry_run=dry_run,
-        logger=logger,
-    )
-    result = "success" if ok else "error"
-    final_reason = f"{reason}; selected_count={selected_count}"
-    logger.event(action="stop", result=result, state=next_state, reason=final_reason)
-    if not ok:
-        logger.failure(final_reason)
-    return ok, final_reason
+    reason = "legacy arena auto-start disabled; use run_daily_arena for one journaled free battle"
+    logger.event(action="stop", result="blocked", reason=reason, input_sent=False)
+    return False, reason
 
 
 def wait_and_close_repeat_result(
@@ -947,58 +894,8 @@ def confirm_optional_rank_change(
 
 
 def run_daily_arena(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
-    ok, reason = enter_battlefield(dry_run=dry_run, log_root=log_root / "01-battlefield")
-    if not ok or dry_run:
-        return ok, reason
-
-    hwnd = find_game_window()
-    if not hwnd:
-        return False, "game window not found after entering battlefield"
-    battlefield_image = safe_capture_client(hwnd)
-    state, _details = classify_state(battlefield_image)
-    if state in {"plaza", "arena_cartridge_bar"} or is_returnable_battlefield(
-        state,
-        battlefield_image,
-    ):
-        ok, reason = enter_arena_from_plaza(
-            dry_run=False,
-            log_root=log_root / "02-cartridge-route",
-        )
-        if not ok:
-            return False, reason
-        state, _details = classify_state(safe_capture_client(hwnd))
-    if state in {"arena_lobby", "reward_overlay"}:
-        ok, reason = enter_battle_prep(dry_run=False, log_root=log_root / "03-pool")
-        if not ok:
-            return False, reason
-    elif state != "arena_battle_prep":
-        return False, f"unexpected state after entering battlefield: {state}"
-
-    ok, reason = open_auto_battle(dry_run=False, log_root=log_root / "04-auto-dialog")
-    if not ok:
-        return False, reason
-    ok, reason = maximize_and_start_auto_battle(
-        dry_run=False,
-        log_root=log_root / "05-auto-start",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = wait_and_close_repeat_result(
-        dry_run=False,
-        log_root=log_root / "06-repeat-result",
-    )
-    if not ok:
-        return False, reason
-    ok, reason = leave_arena_victory(
-        dry_run=False,
-        log_root=log_root / "07-leave",
-    )
-    if not ok:
-        return False, reason
-    return confirm_optional_rank_change(
-        dry_run=False,
-        log_root=log_root / "08-rank-change",
-    )
+    from settlement_arena import run_settlement_arena
+    return run_settlement_arena(dry_run=dry_run, log_root=log_root)
 
 
 def main() -> None:

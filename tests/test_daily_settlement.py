@@ -60,6 +60,25 @@ class RecognitionTests(unittest.TestCase):
 
 
 class JournalTests(unittest.TestCase):
+    def test_restaurant_navigation_recovery_requires_fresh_same_row(self):
+        image = Image.new("RGB", (2304, 1296))
+        resources = ("1,237,463", "0/180", "0/60")
+        for state, fresh_resources, row_y, expected in (("daily", resources, 735, True),
+                                                        ("unknown", resources, 735, False),
+                                                        ("daily", ("1", "0/180", "0/60"), 735, False),
+                                                        ("daily", resources, 879, False)):
+            with self.subTest(state=state, row_y=row_y), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(s, "find_game_window", return_value=1), \
+                    patch.object(s, "_open", return_value=(image, {"resources": resources})), \
+                    patch.object(s, "read_business_item", side_effect=[{"title_y": 735}, {"title_y": row_y}]), \
+                    patch.object(s, "_click") as click, \
+                    patch.object(s, "_wait", side_effect=[RuntimeError("dropped navigation"), (image, {})]), \
+                    patch.object(s, "safe_capture_client", return_value=image), \
+                    patch.object(s, "recognize_settlement_page", return_value=(state, {"resources": fresh_resources})):
+                ok, _ = s.enter_settlement_restaurant(dry_run=False, log_root=Path(temporary))
+                self.assertEqual(ok, expected)
+                self.assertEqual(click.call_count, 2 if expected else 1)
+
     def setUp(self):
         self.image = Image.new("RGB", (2304, 1296), "white")
         self.resources = ("1,235,513", "180/180", "60/60")
