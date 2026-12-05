@@ -78,9 +78,16 @@ def read_claims(image, details):
         result[key] = {"y": round(y), "action": action.group()}
         if key == "tasks":
             result[key]["ready"] = _hand_ready(image, round(y))
-    if not _one(entries, "助手工作情况", (340, 1030, 680, 1120)):
+    helpers = [(x, y) for x, y, text, score in entries
+               if 350 <= x <= 720 and max(row["y"] for row in result.values()) < y <= 1100
+               and score >= .90 and text == "助手工作情况"]
+    if len(helpers) != 1:
         raise ValueError("list bottom not verified")
-    if not _crop_text(image, (300, 1100, 940, 1160), "在.*奇幻广场.*领地中为助手分配工作后解锁。"):
+    # Claimed customer rows disappear, changing the list height. The locked
+    # assistant text belongs to its current heading, not an old screen offset.
+    helper_y = round(helpers[0][1])
+    if not _crop_text(image, (300, helper_y + 35, 940, helper_y + 75),
+                      "在.*奇幻广场.*领地中为助手分配工作后解锁。"):
         raise ValueError("assistant unlocked/unknown; outside migrated scope")
     counts = []
     for pattern in CONTENT:
@@ -92,8 +99,7 @@ def read_claims(image, details):
         right = x > 1550
         box = (1980 if right else 1480, y - 20, 2050 if right else 1555, y + 20)
         counter = _one(entries, r"[0-6]", box)
-        if counter is None and not any(box[0] <= cx <= box[2] and box[1] <= cy <= box[3]
-                                       for cx, cy, _, _ in entries):
+        if counter is None:
             crop = ImageOps.autocontrast(image.crop(box).convert("L")).convert("RGB")
             counter = _crop_text(crop, (0, 0, crop.width, crop.height), r"[0-6]")
         if counter is None:
@@ -122,15 +128,18 @@ def _bottom(hwnd, logger):
     image, _ = _wait(hwnd, logger, "batch-list", _page("daily"))
     for attempt in range(3):
         state, details = recognize_settlement_page(image)
+        if state != "daily":
+            raise RuntimeError("batch list source unverified; no scroll")
         try:
             read_claims(image, details)
             return
-        except (ValueError, KeyError):
+        except (ValueError, KeyError) as exc:
+            logger.event(action="batch_list_probe", attempt=attempt, state=state, reason=str(exc))
             if attempt == 2:
-                raise RuntimeError("batch list bottom unverified")
+                raise RuntimeError("batch list bottom unverified: " + str(exc)) from exc
         swipe_ratio_logged(hwnd, image, (1010 / 2304, 1000 / 1296), (1010 / 2304, 410 / 1296),
                            key=f"batch_list_bottom_{attempt}", logger=logger, foreground=True, duration=.6)
-        image, _ = _wait(hwnd, logger, "batch-scroll", _page("daily"))
+        image, _ = _wait(hwnd, logger, f"batch-scroll-{attempt}", _page("daily"))
 
 
 def _hand_ready(image, y):

@@ -162,13 +162,13 @@ def run_settlement_arena(*, dry_run, log_root):
         if game_day_key() != day:
             raise RuntimeError("day changed after arena reservation")
         _click(hwnd, image, (1250, 988), "arena_one_free_battle", logger)
-        ok, reason = wait_and_close_repeat_result(dry_run=False, log_root=log_root / "result")
+        ok, reason = wait_and_close_repeat_result(dry_run=False, log_root=log_root / "result", require_repeat=True)
         if not ok:
             raise RuntimeError(reason)
-        image = safe_capture_client(hwnd, logger=logger)
-        state, _ = classify_state(image)
-        if state not in {"arena_victory_result", "arena_rank_change"}:
-            raise RuntimeError("actual arena settlement missing; pending, no replay")
+        def actual_result(frame):
+            state, details = classify_state(frame)
+            return state in {"arena_victory_result", "arena_rank_change"}, {**details, "state": state}
+        image, _ = _wait(hwnd, logger, "arena-actual-result", actual_result)
         record["result"] = str(logger.save_image(image, "arena-result-verified.png").resolve())
         _write_record(path, record)
         for operation, name in ((leave_arena_victory, "leave"), (confirm_optional_rank_change, "rank")):

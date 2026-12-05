@@ -1402,6 +1402,9 @@ def click_with_fixed_retry(
                 "retry cancelled"
             )
             return False, current_state, current_image, reason
+        if current_state != source_state:
+            reason = f"{description} ended in {current_state}; source {source_state} unverified, retry cancelled"
+            return False, current_state, current_image, reason
         if attempt < attempts:
             logger.event(
                 action="retry_click",

@@ -1239,6 +1239,15 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             key = "arena_home"
             description = "return home from arena lobby"
             expected = {"real_home", "home_overlay", "blocking_ad_overlay", "loading"}
+        elif state == "arena_repeat_battle_result":
+            key = "arena_repeat_result_close"
+            description = "close leftover arena repeat result before returning home"
+            expected = {"arena_victory_result", "arena_rank_change", "arena_lobby", "loading"}
+        elif state == "arena_victory_result":
+            summary = details.get("arena_victory_text", {}).get("matches", {}).get("summary", [])
+            key = "arena_defeat_leave" if any(label in summary for label in ("DEFEAT", "战败")) else "arena_victory_leave"
+            description = "leave leftover arena result before returning home"
+            expected = {"arena_repeat_battle_result", "arena_rank_change", "arena_lobby", "loading"}
         elif state == "arena_rank_change":
             key = "arena_rank_confirm"
             description = "confirm leftover arena rank change before returning home"

@@ -72,6 +72,7 @@ class ArenaTests(unittest.TestCase):
                         patch.object(a, "read_dialog", return_value=dict(free_only=True, count=1, cost=1, wine=46, multiplier=1)), \
                         patch("daily_arena.enter_battle_prep", return_value=(True, "prepared")), patch("daily_arena.open_auto_battle", return_value=(True, "dialog")), \
                         patch("daily_arena.wait_and_close_repeat_result", return_value=(True, "result")), \
+                        patch.object(a, "_wait", side_effect=RuntimeError("actual result missing") if failure == "result" else None, return_value=(image, {})), \
                         patch("daily_arena.leave_arena_victory", return_value=(True, "left")), patch("daily_arena.confirm_optional_rank_change", return_value=(True, "lobby")), \
                         patch.object(a, "classify_state", return_value=("unknown" if failure == "result" else "arena_victory_result", {})), \
                         patch.object(a, "return_arena_home", return_value=image), patch.object(a, "_click") as click:

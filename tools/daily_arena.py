@@ -702,6 +702,7 @@ def wait_and_close_repeat_result(
     dry_run: bool,
     log_root: Path,
     timeout: float = 1800.0,
+    require_repeat: bool = False,
 ) -> tuple[bool, str]:
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="daily_arena_wait_and_close_result", dry_run=dry_run)
@@ -728,14 +729,22 @@ def wait_and_close_repeat_result(
             screenshot=str(image_path),
         )
         if state in ARENA_STABLE_EXIT_STATES:
+            if require_repeat:
+                reason = "actual arena repeat settlement missing; pending, no replay"
+                logger.failure(reason)
+                return False, reason
             reason = f"manual arena exit reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
-        if state in ARENA_POST_BATTLE_STATES:
+        if state in ARENA_POST_BATTLE_STATES and not require_repeat:
             reason = f"arena post-battle handoff reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
         if state != "arena_repeat_battle_result":
+            # Network loading remains unbounded, including while waiting for
+            # the delayed repeat overlay above the first victory frame.
+            if state in {"loading", "restaurant_loading"}:
+                deadline = time.monotonic() + timeout
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -743,10 +752,14 @@ def wait_and_close_repeat_result(
             hwnd,
             image,
             "arena_repeat_result_close",
-            verify=lambda candidate, _image: candidate != "arena_repeat_battle_result",
+            verify=lambda candidate, _image: candidate in (
+                ARENA_POST_BATTLE_STATES if require_repeat
+                else ARENA_POST_BATTLE_STATES | ARENA_STABLE_EXIT_STATES
+            ),
             description="close repeated arena battle result",
             dry_run=dry_run,
             logger=logger,
+            wait_on_unknown_transition=True,
         )
         result = "success" if ok else "error"
         logger.event(action="stop", result=result, state=next_state, reason=reason)
@@ -799,6 +812,8 @@ def leave_arena_victory(
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
         if state != "arena_victory_result":
+            if state in {"loading", "restaurant_loading"}:
+                deadline = time.monotonic() + timeout
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -816,10 +831,11 @@ def leave_arena_victory(
             hwnd,
             image,
             leave_key,
-            verify=lambda candidate, _image: candidate != "arena_victory_result",
+            verify=lambda candidate, _image: candidate in ARENA_STABLE_EXIT_STATES | {"arena_rank_change"},
             description="leave arena victory result",
             dry_run=dry_run,
             logger=logger,
+            wait_on_unknown_transition=True,
         )
         result = "success" if ok else "error"
         logger.event(action="stop", result=result, state=next_state, reason=reason)
@@ -869,6 +885,8 @@ def confirm_optional_rank_change(
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
         if state != "arena_rank_change":
+            if state in {"loading", "restaurant_loading"}:
+                deadline = time.monotonic() + timeout
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -876,10 +894,11 @@ def confirm_optional_rank_change(
             hwnd,
             image,
             "arena_rank_confirm",
-            verify=lambda candidate, _image: candidate != "arena_rank_change",
+            verify=lambda candidate, _image: candidate in stable_states,
             description="confirm arena promotion or demotion",
             dry_run=dry_run,
             logger=logger,
+            wait_on_unknown_transition=True,
         )
         result = "success" if ok else "error"
         logger.event(action="stop", result=result, state=next_state, reason=reason)

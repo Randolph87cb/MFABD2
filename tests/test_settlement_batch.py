@@ -15,6 +15,33 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class BatchTests(unittest.TestCase):
+    def test_unknown_list_source_never_scrolls(self):
+        image = Image.new("RGB", (100, 60))
+        with patch.object(b, "_wait", return_value=(image, {})), \
+                patch.object(b, "recognize_settlement_page", return_value=("unknown", {})), \
+                patch.object(b, "swipe_ratio_logged") as swipe:
+            with self.assertRaisesRegex(RuntimeError, "source unverified; no scroll"):
+                b._bottom(123, unittest.mock.MagicMock())
+        swipe.assert_not_called()
+
+    def test_short_list_uses_current_helper_heading_and_rereads_uncertain_counts(self):
+        with Image.open(FIXTURES / "settlement-batch-short-list-2304x1296.png") as image:
+            state, details = s.recognize_settlement_page(image)
+            self.assertEqual(state, "daily")
+            # Keep a low-confidence full-frame number in the field: this must
+            # still trigger an isolated reread, just like an omitted number.
+            details["texts"] = [(x, y, text, .5 if text == "0" else score)
+                                for x, y, text, score in details["texts"]]
+            rows = b.read_claims(image, details)
+            self.assertEqual(rows["counts"], [0, 1, 1, 1])
+            self.assertTrue(rows["tasks"]["ready"])
+            b.verify_footer(image, details, {})
+            for box in ((300, 885, 940, 930), (1480, 542, 1555, 583)):
+                covered = image.copy()
+                covered.paste("black", box)
+                with self.subTest(box=box), self.assertRaises(ValueError):
+                    b.read_claims(covered, details)
+
     def test_native_zero_price_business_scope_and_paid_preview_rejected(self):
         for label, status in (("zero-top", "ready"), ("zero-top-after", "empty")):
             with Image.open(FIXTURES / f"settlement-batch-{label}-2304x1296.png") as image:
