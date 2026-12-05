@@ -4,14 +4,14 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
 
 from chapter_collection import _one, _crop_text, _entries, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _load_record, _open, _page, _wait,
-                              recognize_settlement_page, recognize_business_reward, return_from_settlement)
+                              recognize_settlement_page, recognize_business_reward, return_from_settlement,
+                              same_business_source, free_hand_errors)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
@@ -122,6 +122,19 @@ def _sample(hwnd, logger, label, *, top=False):
     return image, details, rows, path
 
 
+def same_claim_source(first, second):
+    """Keep actions/counts exact while allowing three native pixels of OCR jitter."""
+    if first.keys() != second.keys() or first["counts"] != second["counts"]:
+        return False
+    for key in ("costume", "gear", "content", "tasks"):
+        a, b = first[key], second[key]
+        if {k: v for k, v in a.items() if k != "y"} != {k: v for k, v in b.items() if k != "y"}:
+            return False
+        if abs(a.get("y", 0) - b.get("y", 0)) > 3:
+            return False
+    return True
+
+
 def _bottom(hwnd, logger):
     # Both pre- and post-settlement lists reorder completed rows. The bottom
     # marker plus complete row identities, rather than offsets, grant action.
@@ -143,11 +156,7 @@ def _bottom(hwnd, logger):
 
 
 def _hand_ready(image, y):
-    actual = np.asarray(image.convert("RGB").crop((2080, y - 12, 2155, y + 30)), dtype=float)
-    errors = []
-    for name in ("settlement-free-hand.png", "settlement-disabled-hand.png"):
-        with Image.open(Path(__file__).parent / "assets" / name) as source:
-            errors.append(float(np.abs(actual - np.asarray(source.convert("RGB"), dtype=float)).mean()))
+    errors = free_hand_errors(image, y)
     if min(errors) >= 12 or abs(errors[0] - errors[1]) < 5:
         raise RuntimeError("task reward button unknown; no batch")
     return errors[0] < errors[1]
@@ -230,7 +239,7 @@ def run_settlement_batch(*, dry_run, log_root):
             return _done(logger, "skipped:claim-only batch prerequisites unmet; no intent/input; individual paths retained")
         for item in ITEMS:
             a, z = (sample[2][item] for sample in top)
-            if a["status"] != z["status"] or abs(a.get("title_y", 0) - z.get("title_y", 0)) > 2:
+            if not same_business_source(a, z):
                 raise RuntimeError("business source changed; no batch")
             if z["status"] == "ready" and "seconds" in z and not (z["seconds"] >= 120 and 0 <= z["seconds"] - a["seconds"] <= 60):
                 raise RuntimeError("business accumulation not stable; no batch")
@@ -238,7 +247,7 @@ def run_settlement_batch(*, dry_run, log_root):
         # A nonzero or stale 30 preview remains blocked, regardless of budget.
         sources = [_sample(hwnd, logger, f"batch-before-{i}") for i in (1, 2)]
         before = sources[-1]
-        if sources[0][2] != before[2] or any(resource_values(s[1]) != (balances[2], 0, 0) for s in sources):
+        if not same_claim_source(sources[0][2], before[2]) or any(resource_values(s[1]) != (balances[2], 0, 0) for s in sources):
             raise RuntimeError("claim source/resources changed; no batch")
         work = (any(row["status"] == "ready" for row in top[-1][2].values())
                 or any(before[2][key]["action"] != "完成" for key in ("costume", "gear", "content"))

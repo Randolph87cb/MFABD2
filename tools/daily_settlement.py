@@ -70,6 +70,20 @@ def _title(entries, item):
     return matches[0] if len(matches) == 1 else None
 
 
+def free_hand_errors(image, y):
+    """Align the fixed button art locally when its OCR title centre jitters."""
+    from PIL import Image
+    source = image.convert("RGB")
+    candidates = [np.asarray(source.crop((2080, round(y) - 12 + shift, 2155, round(y) + 30 + shift)),
+                             dtype=float) for shift in range(-3, 4)]
+    errors = []
+    for name in ("settlement-free-hand.png", "settlement-disabled-hand.png"):
+        with Image.open(Path(__file__).parent / "assets" / name) as ref:
+            template = np.asarray(ref.convert("RGB"), dtype=float)
+        errors.append(min(float(np.abs(actual - template).mean()) for actual in candidates))
+    return errors
+
+
 def read_business_item(image, item, details):
     """Only complete rows at the demonstrated top of the list grant input."""
     entries = details["texts"]
@@ -99,13 +113,7 @@ def read_business_item(image, item, details):
         raise ValueError("single-item action missing")
     # This strip is inside the free hand-icon button, above its action label.
     # A numeric cost/icon added to a future button invalidates the observed art.
-    from PIL import Image
-    actual = np.asarray(image.crop((2080, round(y) - 12, 2155, round(y) + 30)), dtype=float)
-    errors = []
-    for name in ("settlement-free-hand.png", "settlement-disabled-hand.png"):
-        with Image.open(Path(__file__).parent / "assets" / name) as ref:
-            errors.append(float(np.abs(actual - np.asarray(ref.convert("RGB"), dtype=float)).mean()))
-    error, disabled_error = errors
+    error, disabled_error = free_hand_errors(image, y)
     median = float(np.median(np.asarray(image.convert("L").crop((2080, y, 2155, y + 25)))))
     ready = error < 12 and median >= 180
     disabled = disabled_error < 12 and 50 <= median <= 130
@@ -296,12 +304,32 @@ def _sample(hwnd, logger, item, label):
     return image, details, row, str(path.resolve())
 
 
+def same_business_source(first, second):
+    """Compare business state with bounded native-pixel OCR jitter.
+
+    Each row has already passed its own text, timer and free-button checks.
+    Recognition scores/template errors are diagnostics, not business identity.
+    """
+    if first["status"] != second["status"]:
+        return False
+    for field in ("title_y", "point"):
+        a, b = first.get(field), second.get(field)
+        if a is None or b is None:
+            if a != b:
+                return False
+        elif field == "point":
+            if len(a) != len(b) or any(abs(x - y) > 3 for x, y in zip(a, b)):
+                return False
+        elif abs(a - b) > 3:
+            return False
+    return True
+
+
 def _claim_item(hwnd, logger, item, path, day):
     samples = [_sample(hwnd, logger, item, f"{item}-before-{i}") for i in (1, 2)]
     image, details, row, screenshot = samples[-1]
     first = samples[0]
-    if (first[1]["resources"] != details["resources"] or first[2]["status"] != row["status"]
-            or first[2].get("point") != row.get("point")):
+    if first[1]["resources"] != details["resources"] or not same_business_source(first[2], row):
         raise RuntimeError("inconsistent source; no claim")
     if row["status"] in {"absent", "empty"}:
         return False

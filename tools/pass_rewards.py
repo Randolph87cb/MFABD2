@@ -419,8 +419,10 @@ def _wait_for_pass_selection(
     attempt: int = 1,
 ) -> tuple[bool, Image.Image, dict[str, Any]]:
     """Require evidence that the clicked card, rather than the old panel, won."""
+    last_matched_state = None
 
     def selection_effect(candidate: Image.Image) -> tuple[bool, dict[str, Any]]:
+        nonlocal last_matched_state
         is_page, page_details = _confirm_pass_reward_page(candidate)
         has_panel, panel_details = _confirm_selected_pass_panel(candidate)
         has_task_page, task_details = _confirm_pass_task_page(candidate)
@@ -428,7 +430,15 @@ def _wait_for_pass_selection(
         identity_matches = _pass_identity_matches(expected_identity, detail_texts)
         state = "overview" if has_panel else "task_page" if has_task_page else "unknown"
         state_transition_matches = previous_state == "task_page" and state == "overview"
-        return is_page and state != "unknown" and (identity_matches or state_transition_matches), {
+        # Selecting a card from a task page first restores its overview. Shared
+        # branding in the old task panel can match the next card while the click
+        # is still in flight; it must never authorize a claim on that old panel.
+        stale_task_page = previous_state == "task_page" and state == "task_page"
+        matched = (is_page and state != "unknown" and not stale_task_page
+                   and (identity_matches or state_transition_matches))
+        same_state = last_matched_state in (None, state)
+        last_matched_state = state if matched else None
+        return matched and same_state, {
             "page": page_details,
             "panel": panel_details,
             "task_page": task_details,
@@ -438,9 +448,11 @@ def _wait_for_pass_selection(
             "detail_identity": identity_details,
             "identity_matches": identity_matches,
             "state_transition_matches": state_transition_matches,
+            "stale_task_page": stale_task_page,
+            "state_stable": same_state,
             "requirements": (
-                "fixed pass/page state text and either matching card/detail identity text "
-                "or a task-page to overview transition"
+                "two consecutive matching page states; leave the previous task page; "
+                "matching card/detail identity or a task-page to overview transition"
             ),
         }
 
@@ -449,6 +461,7 @@ def _wait_for_pass_selection(
         logger=logger,
         label=f"pass-selected-{step:02d}-attempt-{attempt}",
         recognize=selection_effect,
+        required_consecutive=2,
     )
 
 
@@ -495,13 +508,17 @@ def _select_pass_card(
         if (
             attempt >= MAX_PASS_CARD_SELECT_ATTEMPTS
             or last_details.get("state") not in {"overview", "task_page"}
-            or last_details.get("identity_matches") is not False
+            or (last_details.get("identity_matches") is not False and not last_details.get("stale_task_page"))
         ):
             return False, selected, last_details
 
         matching_badge: dict[str, Any] | None = None
         matching_details: dict[str, Any] = {}
         for candidate in _find_pass_badges(selected):
+            # No list scrolling occurred. Shared branding on a different card
+            # does not authorize retrying that other row.
+            if _badge_fingerprint(candidate) != _badge_fingerprint(current_badge):
+                continue
             candidate_identity, identity_details = _read_pass_card_identity(selected, candidate)
             if _pass_identity_matches(expected_identity, candidate_identity):
                 matching_badge = candidate

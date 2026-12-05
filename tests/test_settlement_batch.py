@@ -100,12 +100,20 @@ class BatchTests(unittest.TestCase):
                 if failure == "post": after_business["fishing_basket"]["status"] = "ready"
                 if failure == "customer": after_business["regular_customers"]["status"] = "empty"
                 details = {"resources": ("1,236,063", "0/180", "0/60")}
-                rows = {k: {"action": "完成"} for k in ("costume", "gear", "content")}
-                rows.update(counts=[0, 0, 0, 0], tasks={"ready": False})
+                rows = {k: {"action": "完成", "y": 500 + 144 * i}
+                        for i, k in enumerate(("costume", "gear", "content"))}
+                rows.update(counts=[0, 0, 0, 0], tasks={"ready": False, "y": 932})
                 top = image, details, business, str(evidence)
                 bottom = image, details, rows, str(evidence)
                 post = image, details, after_business, str(evidence)
                 samples = [top, top, bottom, bottom, post, post, bottom, bottom]
+                if failure is None:
+                    shifted_business = {k: {**v, "title_y": v["title_y"] - 1} if "title_y" in v else v
+                                        for k, v in business.items()}
+                    shifted_rows = {k: {**v, "y": v["y"] - 2} if isinstance(v, dict) else v
+                                    for k, v in rows.items()}
+                    samples[1] = image, details, shifted_business, str(evidence)
+                    samples[3] = image, details, shifted_rows, str(evidence)
                 def wait(*args):
                     if failure == "reward": raise RuntimeError("reward missing")
                     return image, {"kinds": 3}

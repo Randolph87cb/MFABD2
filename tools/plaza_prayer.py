@@ -45,19 +45,44 @@ def recognize_prayer_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
 
-    def locate(text: str, region: tuple[float, float, float, float], *, prefix: bool = False):
+    details: dict[str, Any] = {"texts": entries, "uncertain": uncertain}
+
+    def locate(text: str, region: tuple[float, float, float, float], *, prefix: bool = False,
+               contains: bool = False, reread: bool = False):
         left, top, right, bottom = region
+        def matches(actual):
+            if contains:
+                return text in actual
+            return actual.startswith(text) if prefix else actual == text
         found = [(x, y) for x, y, actual in entries
                  if left <= x <= right and top <= y <= bottom
-                 and (actual.startswith(text) if prefix else actual == text)]
+                 and matches(actual)]
+        if not found and reread:
+            x0, y0 = round(left * image.width), round(top * image.height)
+            crop = image.crop((x0, y0, round(right * image.width), round(bottom * image.height)))
+            try:
+                local = _ocr_engine()(np.asarray(crop.convert("RGB")))
+                texts = []
+                for box, value, score in zip(local.boxes if local.boxes is not None else (),
+                                             local.txts if local.txts is not None else (),
+                                             local.scores if local.scores is not None else ()):
+                    x, y = float(np.mean(box[:, 0])), float(np.mean(box[:, 1]))
+                    actual = "".join(str(value).split())
+                    texts.append((actual, float(score)))
+                    if float(score) >= .90 and 0 <= x <= crop.width and 0 <= y <= crop.height and matches(actual):
+                        found.append(((x + x0) / image.width, (y + y0) / image.height))
+                details.setdefault("crop_texts", {})[text] = texts
+            except Exception as exc:
+                details["error"] = repr(exc)
         return found[0] if len(found) == 1 else None
 
-    details: dict[str, Any] = {"texts": entries, "uncertain": uncertain}
-    title = locate("游戏卡珍藏集", (0.10, 0.01, 0.28, 0.08))
+    title = locate("游戏卡珍藏集", (0.10, 0.01, 0.28, 0.08), contains=True, reread=True)
     if title:
-        life = locate("生活玩法游戏卡带4/4", (0.06, 0.12, 0.72, 0.85), prefix=True)
-        square = locate("奇幻广场", (0.06, 0.20, 0.92, 0.90))
-        if life and square and square[1] > life[1] + 0.10:
+        life = locate("生活玩法游戏卡带4/4", (0.06, 0.12, 0.72, 0.85), prefix=True, reread=True)
+        # The bottom card caption remains complete below .90 after the list
+        # reaches its end. Keep it clear of the frame edge, not an old scroll Y.
+        square = locate("奇幻广场", (0.06, 0.20, 0.92, 0.95), reread=True) if life else None
+        if life and square and square[1] > life[1] + 0.10 and "error" not in details:
             # Click the poster below its plus/info button, not a mobile coordinate.
             details["card_point"] = (square[0], square[1] - 0.10)
             return "square_card", details
