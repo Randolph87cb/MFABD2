@@ -67,7 +67,9 @@ ACTIVITY_LIST_VISUAL_REGION = (0.175, 0.255, 0.080, 0.485)
 ACTIVITY_LIST_BADGE_REGION = (0.255, 0.170, 0.025, 0.620)
 ACTIVITY_LIST_TEXT_REGION = (0.168, 0.245, 0.105, 0.515)
 ACTIVITY_LIST_END_REGION = (0.168, 0.550, 0.105, 0.210)
-ACTIVITY_DETAIL_IDENTITY_REGION = (0.250, 0.120, 0.660, 0.360)
+# Read the complete detail panel, including titles below the artwork. Exclude
+# the left card list so its event name cannot masquerade as the selected detail.
+ACTIVITY_DETAIL_IDENTITY_REGION = (0.285, 0.245, 0.565, 0.515)
 # Current-client calibration: identify this activity from the single-exchange
 # button on the left.  The adjacent batch button dynamically uses the largest
 # available exchange count, so prefer it whenever the fixed top-right balance
@@ -1227,7 +1229,7 @@ def _click_marked_activity(
             and before_distinct_identity_matched
             and _distinct_activity_identity_matches(expected_identity, detail_texts)
         )
-        return bool(
+        confirmed = bool(
             kind != "unknown"
             and (repeatable_kind is None or kind == repeatable_kind)
             and (
@@ -1236,6 +1238,13 @@ def _click_marked_activity(
                 or same_activity_remains_selected
             )
         )
+        logger.event(action="recognize_activity_selection", label=selection_label,
+                     expected_identity=expected_identity, detail_texts=detail_texts,
+                     expected_kind=repeatable_kind, kind=kind,
+                     identity_matched=identity_matched, identity_newly_matched=identity_newly_matched,
+                     detail_progressed=detail_progressed, same_activity=same_activity_remains_selected,
+                     confirmed=confirmed)
+        return confirmed
 
     changed, current = _wait_for_image(
         hwnd,
