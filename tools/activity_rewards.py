@@ -21,9 +21,8 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image
 
-from free_gacha import RunLogger, safe_capture_client
+from free_gacha import RunLogger, safe_capture_client, classify_state
 from game_text_recognition import (
-    LabelRecognitionSession,
     _recognize_label_groups,
     recognize_home_labels,
     recognize_reward_overlay_labels,
@@ -346,10 +345,10 @@ def _dice_switch_state(image: Image.Image) -> tuple[str, dict[str, Any]]:
 
 def _read_texts_at(image: Image.Image, region: NormalizedRegion) -> tuple[list[str], dict[str, Any]]:
     groups = {"identity": {"region": region, "labels": ()}}
-    if region in (ACTIVITY_LIST_TEXT_REGION, ACTIVITY_LIST_END_REGION):
-        grouped, _matches, error = _recognize_label_groups(image, groups)
-    else:
-        grouped, _matches, error = LabelRecognitionSession(image).recognize(groups)
+    # A full-image OCR box may merge card art, countdowns and adjacent details.
+    # Isolate identity regions before recognition rather than filtering the
+    # centres of those merged boxes afterwards.
+    grouped, _matches, error = _recognize_label_groups(image, groups)
     if error is not None:
         return [], error
     texts = grouped.get("identity", [])
@@ -514,6 +513,48 @@ def _visible_activity_badges(badges):
     return [badge for badge in badges if float(badge["center"][1]) + .095 <= .760]
 
 
+def _unchanged_activity_target(before, current, badge, expected_identity, before_detail_texts):
+    """Grant one navigation retry only from the same marked card/source detail."""
+    badges = _visible_activity_badges(find_red_exclamation_badges(current, ACTIVITY_LIST_BADGE_REGION))
+    nearby = [item for item in badges if max(abs(a-b) for a, b in zip(item["center"], badge["center"])) <= .005]
+    if len(nearby) != 1:
+        return None
+    # Use the fresh card's complete OCR label as the target, including on the
+    # foreground retry. No legacy point is permitted when its label is absent.
+    y = float(nearby[0]["center"][1])
+    box = (round(current.width * .168), round(current.height * (y + .015)),
+           round(current.width * .273), round(current.height * (y + .095)))
+    crop = current.crop(box)
+    _anchors, observations = read_controls(crop, {})
+    labels = {_normalized_ui_text(text) for text in expected_identity}
+    targets = [entry for entry in observations if entry["text"] in labels
+               and not re.fullmatch(r"D-?\d+", entry["text"])]
+    if not targets or not _is_activity_page(current)[0]:
+        return None
+    current_identity, _ = _read_activity_card_identity(current, nearby[0])
+    current_labels = {_normalized_ui_text(text) for text in current_identity}
+    card_labels = {text for text in labels if re.search(r"活动|任务|转盘|宾果", text)}
+    if (not _activity_identity_matches(expected_identity, current_identity)
+            or not card_labels.issubset(current_labels)):
+        return None
+    if card_labels:
+        targets = [entry for entry in targets if entry["text"] in card_labels]
+    if len(targets) != 1:
+        return None
+    detail_texts, _ = _read_texts_at(current, ACTIVITY_DETAIL_IDENTITY_REGION)
+    if not before_detail_texts or not detail_texts or _activity_detail_progressed(before_detail_texts, detail_texts):
+        return None
+    source_kind = recognize_activity_kind(before)[0]
+    if source_kind in {"unknown", "unsafe_paid"} or source_kind != recognize_activity_kind(current)[0]:
+        return None
+    progressed, _ = _activity_list_visual_progress(before, current)
+    if progressed:
+        return None
+    cx, cy = target_center(targets[0], crop)
+    return ((box[0] + cx * crop.width) / current.width,
+            (box[1] + cy * crop.height) / current.height)
+
+
 def recognize_activity_navigation(image: Image.Image) -> tuple[bool, dict[str, Any]]:
     """Use the fixed upper-left page title, not activity copy in the body."""
     grouped, _matches, error = _recognize_label_groups(image, {"page": CONTROL_GROUPS["page"]})
@@ -558,6 +599,9 @@ def _wait_for_image(
         )
         if found:
             return True, image
+        # Network waits are unbounded; a loading frame never permits a retry.
+        if classify_state(image)[0] in {"loading", "restaurant_loading"}:
+            deadline = time.monotonic() + timeout
         if time.monotonic() >= deadline:
             return False, image
         time.sleep(POLL_INTERVAL)
@@ -1123,6 +1167,7 @@ def _click_marked_activity(
     *,
     logger: RunLogger,
     dry_run: bool,
+    selection_label: str = "activity-selected",
 ) -> tuple[bool, Image.Image, str]:
     badge_x, badge_y = badge["center"]
     expected_identity, identity_details = _read_activity_card_identity(image, badge)
@@ -1184,6 +1229,7 @@ def _click_marked_activity(
         )
         return bool(
             kind != "unknown"
+            and (repeatable_kind is None or kind == repeatable_kind)
             and (
                 identity_newly_matched
                 or detail_progressed
@@ -1194,9 +1240,20 @@ def _click_marked_activity(
     changed, current = _wait_for_image(
         hwnd,
         logger=logger,
-        label="activity-selected",
+        label=selection_label,
         predicate=selection_confirmed,
     )
+    if not changed:
+        # The final observation is the retry source, never the pre-click frame.
+        # A new/unknown detail must never replay the selection.
+        logger.save_image(current, selection_label + "-retry-source.png")
+        point = _unchanged_activity_target(image, current, badge, expected_identity, before_detail_texts)
+        logger.event(action="activity_selection_retry_check", permitted=point is not None, point=point)
+        if point is not None:
+            click_ratio_logged(hwnd, current, point, key="activity_marked_list_entry_retry",
+                               logger=logger, foreground=True)
+            changed, current = _wait_for_image(
+                hwnd, logger=logger, label=selection_label + "-retry", predicate=selection_confirmed)
     if not changed:
         return False, current, (
             "点击带红色感叹号的活动后，详情标题未与列表名称匹配，或活动类型未识别"
@@ -1306,7 +1363,8 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                      clipped=len(all_badges) - len(badges))
         if badges:
             selected, image, reason = _click_marked_activity(
-                hwnd, image, badges[0], logger=logger, dry_run=False
+                hwnd, image, badges[0], logger=logger, dry_run=False,
+                selection_label=f"activity-selected-{cycle}",
             )
             if not selected:
                 logger.failure(reason)

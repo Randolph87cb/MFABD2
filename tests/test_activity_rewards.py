@@ -597,6 +597,7 @@ class ActivitySettlementTests(unittest.TestCase):
             patch("activity_rewards.safe_capture_client", return_value=image),
             patch("activity_rewards.recognize_reward_overlay_labels", return_value=(False, {})),
             patch("activity_rewards.recognize_activity_controls", return_value=({}, {})),
+            patch("activity_rewards.classify_state", return_value=("unknown", {})),
             patch("activity_rewards.time.monotonic", side_effect=[0, 100]),
             patch("activity_rewards._return_to_activity_index") as return_index,
             patch("activity_rewards._click_then_return") as confirm,

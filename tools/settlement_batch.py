@@ -22,6 +22,22 @@ POTION_DAILY_LIMIT = 300  # User authorization, 2026-12-04; never buy resources.
 CONTENT = ("天赋技能[一－—-]派遣", "恶魔城", "末日之书", "广场[一－—-]女神像祈祷")
 
 
+def _content_count(image, entries, box, label):
+    counter = _one(entries, r"[0-6]", box)
+    if counter is not None:
+        return int(counter.group())
+    # Thin native digits can remain low-confidence at 3x. Isolate the field
+    # before increasing scale; never lower numeric confidence or extract a
+    # digit from a merged caption. The caller still compares two live frames.
+    crop = ImageOps.autocontrast(image.crop(box).convert("L")).convert("RGB")
+    for scale in (3, 5):
+        enlarged = crop.resize((crop.width * scale, crop.height * scale))
+        counter = _one(_entries(enlarged), r"[0-6]", (0, 0, enlarged.width, enlarged.height))
+        if counter is not None:
+            return int(counter.group())
+    raise ValueError(f"content count missing: {label}; roi={box}")
+
+
 def batch_receipt(day=None):
     day = day or game_day_key()
     return _load_record(STATE_ROOT / day / "batch.json", day, "batch")
@@ -91,20 +107,16 @@ def read_claims(image, details):
         raise ValueError("assistant unlocked/unknown; outside migrated scope")
     counts = []
     for pattern in CONTENT:
-        found = [(x, y) for x, y, text, score in entries if 1080 <= x <= 1900 and score >= .95
+        found = [(x, y) for x, y, text, score in entries
+                 if 1080 <= x <= 1900 and result["content"]["y"] - 20 <= y <= result["content"]["y"] + 85
+                 and score >= .90
                  and re.fullmatch(pattern, text)]
         if len(found) != 1:
-            raise ValueError("content counter context missing")
+            raise ValueError("content counter context missing: " + pattern)
         x, y = found[0]
         right = x > 1550
         box = (1980 if right else 1480, y - 20, 2050 if right else 1555, y + 20)
-        counter = _one(entries, r"[0-6]", box)
-        if counter is None:
-            crop = ImageOps.autocontrast(image.crop(box).convert("L")).convert("RGB")
-            counter = _crop_text(crop, (0, 0, crop.width, crop.height), r"[0-6]")
-        if counter is None:
-            raise ValueError("content count missing")
-        counts.append(int(counter.group()))
+        counts.append(_content_count(image, entries, box, pattern))
     if any(count > maximum for count, maximum in zip(counts, (6, 1, 1, 1))):
         raise ValueError("unverified content quantity")
     result["counts"] = counts
@@ -147,7 +159,8 @@ def _bottom(hwnd, logger):
             read_claims(image, details)
             return
         except (ValueError, KeyError) as exc:
-            logger.event(action="batch_list_probe", attempt=attempt, state=state, reason=str(exc))
+            path = logger.save_image(image, f"batch-list-probe-{attempt}.png")
+            logger.event(action="batch_list_probe", attempt=attempt, state=state, reason=str(exc), screenshot=str(path))
             if attempt == 2:
                 raise RuntimeError("batch list bottom unverified: " + str(exc)) from exc
         swipe_ratio_logged(hwnd, image, (1010 / 2304, 1000 / 1296), (1010 / 2304, 410 / 1296),
