@@ -14,10 +14,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
-from free_gacha import RunLogger
+from free_gacha import RunLogger, classify_state
 from game_text_recognition import _ocr_engine, recognize_home_labels
 from open_game import find_game_window
 from reward_flow import click_ratio_logged, prepare_actionable_home, wait_for_recognition
@@ -84,6 +85,24 @@ def _difference(image, name, box, *, shift=False):
     return min(float(np.abs(np.asarray(image.crop((left + dx, top + dy, right + dx, bottom + dy)),
                                        dtype=float) - template).mean())
                for dx in horizontal_offsets for dy in offsets)
+
+
+def _ground_portal_point(image):
+    """Track the demonstrated ground control locally at native pixel precision.
+
+    Camera settling moves the template by individual pixels. Keep the original
+    colour error bound and return the matched control's point, not its old one.
+    The caller separately verifies town identity and an unobstructed field.
+    """
+    left, top = 955 - 27, 610 - 60
+    region = np.asarray(image.convert("RGB").crop((left, top, 1035 + 27, 690 + 60)))
+    with Image.open(ASSETS / "chapter-ground-portal.png") as source:
+        template = np.asarray(source.convert("RGB"))
+    errors = cv2.matchTemplate(region, template, cv2.TM_SQDIFF)
+    _, _, (x, y), _ = cv2.minMaxLoc(errors)
+    height, width = template.shape[:2]
+    error = float(np.abs(region[y:y + height, x:x + width].astype(float) - template).mean())
+    return (left + x + 55, top + y + 60) if error < 10 else None
 
 
 def recognize_chapter_page(image):
@@ -183,12 +202,13 @@ def recognize_chapter_page(image):
                 hand = _difference(image, "chapter-portal-hand", (1660, 1030, 1725, 1090)) < 10
                 # Nearby companions can replace the F hand with a quest icon.
                 # Only this observed, unobstructed ground-circle crop permits
-                # the demonstrated direct-circle input at the fixed position.
+                # the demonstrated direct-circle input at its matched position.
                 # Exclude the lower/right edge where roaming companions pass.
-                ground_portal = scene == "circle" and _difference(
-                    image, "chapter-ground-portal", (955, 610, 1035, 690)) < 10
+                portal_point = _ground_portal_point(image) if scene == "circle" else None
+                ground_portal = portal_point is not None
                 return "field", {**details, "scene": scene, "empty_slot": empty,
-                                 "portal_hand": hand, "ground_portal": ground_portal}
+                                 "portal_hand": hand, "ground_portal": ground_portal,
+                                 "portal_point": portal_point}
         return "unknown", details
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
@@ -242,10 +262,16 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
     def stop(reason):
         raise RuntimeError(reason)
 
-    def wait(expected, label, timeout=30):
+    def wait(expected, label, timeout=30, *, portal_source=False):
         def recognize(candidate):
             state, details = recognize_chapter_page(candidate)
-            return state in expected, {**details, "state": state}
+            actionable = (not portal_source or details.get("scene") == "board"
+                          or details.get("portal_hand") or details.get("ground_portal"))
+            found = state in expected and actionable
+            if not found:
+                loading, _ = classify_state(candidate)
+                details = {**details, "network_loading": loading in {"loading", "restaurant_loading"}}
+            return found, {**details, "state": state}
         ok, image, details = wait_for_recognition(
             hwnd, logger=logger, label=label, recognize=recognize, timeout=timeout)
         if not ok:
@@ -293,12 +319,14 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
         if not skipped:
             # The two whitelisted spawns have independently demonstrated portal inputs.
             if pending is None:
+                if not (details["scene"] == "board" or details["portal_hand"] or details["ground_portal"]):
+                    image, details = wait({"field"}, "chapter-portal-source", portal_source=True)
                 if details["scene"] == "board":
                     click(image, (748, 1235), "chapter_visible_portal")
                 elif details["portal_hand"]:
                     click(image, (1694, 1064), "chapter_portal_hand")
                 elif details["ground_portal"]:
-                    click(image, (1010, 670), "chapter_visible_portal")
+                    click(image, details["portal_point"], "chapter_visible_portal")
                 else:
                     stop("缺少可用传送点交互控件")
                 image, _ = wait({"portal"}, "chapter-portal")

@@ -35,6 +35,17 @@ def _content_count(image, entries, box, label):
         counter = _one(_entries(enlarged), r"[0-6]", (0, 0, enlarged.width, enlarged.height))
         if counter is not None:
             return int(counter.group())
+    # Values are right aligned. Remove excess horizontal padding without
+    # clipping the complete native digit; thin strokes need a different OCR
+    # context, not progressively larger copies of the same wide field.
+    left, top, right, bottom = box
+    narrow = image.crop((left + 25, top, right - 10, bottom)).convert("L")
+    for source in (narrow, ImageOps.autocontrast(narrow)):
+        for scale in (3, 5):
+            enlarged = source.convert("RGB").resize((source.width * scale, source.height * scale))
+            counter = _one(_entries(enlarged), r"[0-6]", (0, 0, enlarged.width, enlarged.height))
+            if counter is not None:
+                return int(counter.group())
     raise ValueError(f"content count missing: {label}; roi={box}")
 
 

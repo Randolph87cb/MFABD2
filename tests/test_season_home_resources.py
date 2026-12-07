@@ -21,13 +21,16 @@ class SeasonHomeResourceTests(unittest.TestCase):
         cls.entries = season._entries(cls.image)
 
     def test_retained_failure_and_entry_badge_are_read_without_artwork_dependency(self):
-        with patch.object(season, "_entries", return_value=self.entries):
+        original = season._entries
+        with patch.object(season, "_entries", side_effect=lambda im:
+                          self.entries if im.size == self.image.size else original(im)):
             ok, details = season.recognize_season_home(self.image, entry=True)
         self.assertTrue(ok, details)
         self.assertEqual(details["balances"], (180486, 116148612, 1225993))
         covered = self.image.copy()
         covered.paste("black", (1900, 810, 2120, 895))
-        with patch.object(season, "_entries", return_value=self.entries):
+        with patch.object(season, "_entries", side_effect=lambda im:
+                          self.entries if im.size == self.image.size else original(im)):
             self.assertFalse(season.recognize_season_home(covered, entry=True)[0])
 
     def test_missing_and_merged_balances_are_re_read_in_each_value_roi(self):
@@ -66,13 +69,15 @@ class SeasonHomeResourceTests(unittest.TestCase):
                 self.assertIsNone(season._home_balance(self.image, [], season.HOME_BALANCE_BOXES[0]))
 
     def test_both_recheck_flows_reach_verified_entry_and_log_field_failure(self):
+        original_entries = season._entries
         for runner, action in ((season.run_season_battle_recheck, "season_home_check"),
                                (season.run_mamono_preparation_recheck, "mamono_home_check")):
             for failed in (False, True):
                 with tempfile.TemporaryDirectory() as directory, \
                         patch.object(season, "find_game_window", return_value=123), \
                         patch.object(season, "prepare_actionable_home", return_value=(True, self.image, "home")), \
-                        patch.object(season, "_entries", return_value=self.entries), \
+                        patch.object(season, "_entries", side_effect=lambda im:
+                                     self.entries if im.size == self.image.size else original_entries(im)), \
                         patch.object(season, "click_ratio_logged") as click:
                     original = season._home_balance
                     with patch.object(season, "_home_balance", side_effect=lambda *args: None if failed else original(*args)):

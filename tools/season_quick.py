@@ -191,6 +191,7 @@ def run_season_quick(*, dry_run, log_root):
         if not ok:
             raise RuntimeError(reason)
         found, home = recognize_season_home(image, entry=True)
+        logger.event(action="season_home_check", found=found, details=home)
         if not found:
             raise RuntimeError("season home/balances unverified")
         if dry_run:

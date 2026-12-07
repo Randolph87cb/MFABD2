@@ -78,11 +78,18 @@ def recognize_season_home(image, *, entry=False):
             # subtitle in the season panel identify navigation, not permission
             # to fight. The destination must still pass its own layout checks.
             countdown = _label(entries, r"D-(?:\d{1,2}|DAY)", (1900, 810, 2120, 895))
-            if countdown is None and not any(1900 <= x <= 2120 and 810 <= y <= 895
-                                            for x, y, _, _ in entries):
-                # The moving artwork can make full-frame OCR omit the badge.
-                countdown = _crop_text(image, (1900, 810, 2120, 895), r"D-(?:\d{1,2}|DAY)")
+            if countdown is None:
+                # Artwork/notification glyphs can coexist with the complete
+                # badge. Isolate the region and select its unique full label,
+                # rather than requiring it to be the only OCR box in the ROI.
+                box = (1900, 810, 2120, 895)
+                crop = image.crop(box)
+                crop = crop.resize((crop.width * 3, crop.height * 3))
+                countdown = _label(_entries(crop), r"D-(?:\d{1,2}|DAY)",
+                                   (0, 0, crop.width, crop.height))
             subtitle = _one(entries, r".+解锁", (1880, 975, 2150, 1035))
+            if subtitle is None:
+                subtitle = _crop_text(image, (1880, 975, 2150, 1035), r".+解锁")
             if not countdown or not subtitle:
                 return False, {**details, "error": "unverified season entry controls"}
         return True, {**details, "balances": tuple(int(m.group().replace(",", "")) for m in balances)}

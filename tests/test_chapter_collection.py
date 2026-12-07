@@ -545,7 +545,7 @@ class ChapterFlowTests(unittest.TestCase):
     def test_exhausted_insufficient_or_nonempty_slot_never_cast(self):
         for options in (dict(used=7), dict(balance=9),
                         dict(change=("chapter-tab-three", dict(empty_slot=False))),
-                        dict(change=("chapter-field", dict(portal_hand=False)))):
+                        dict(change=("chapter-field", dict(portal_hand=False)), fail="chapter-portal-source")):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (ok, _), events, _ = self.run_flow(root, **options)

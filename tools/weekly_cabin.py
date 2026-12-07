@@ -10,9 +10,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image
 
+from chapter_collection import _entries
 from free_gacha import RunLogger
 from game_text_recognition import _ocr_engine, recognize_home_labels
 from open_game import find_game_window
@@ -126,6 +128,28 @@ def recognize_cabin_navigation(image):
     return recognize_cabin_page(image, navigation_only=True)
 
 
+def cabin_entry_point(image):
+    """Pair the current complete cabin label with its actual house control."""
+    box = (130, 210, 275, 260)
+    crop = image.crop(box)
+    labels = [(x + box[0], y + box[1]) for x, y, text, score in _entries(crop)
+              if text == "我的小屋" and score >= .90]
+    if len(labels) != 1:
+        raise RuntimeError("小屋入口文字缺失或歧义；未输入")
+    x, y = labels[0]
+    left, top = round(x - 65), round(y - 110)
+    region = np.asarray(image.convert("RGB").crop((left, top, round(x + 65), round(y - 20))))
+    with Image.open(Path(__file__).parent / "assets/cabin-home-icon.png") as source:
+        template = np.min(np.asarray(source.convert("RGB")), axis=2) > 210
+    mask = np.min(region, axis=2) > 210
+    scores = cv2.matchTemplate(mask.astype("uint8"), template.astype("uint8"), cv2.TM_CCOEFF_NORMED)
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    rows, columns = np.where(scores >= .90)
+    if score < .90 or any(abs(px - dx) > 15 or abs(py - dy) > 15 for px, py in zip(columns, rows)):
+        raise RuntimeError("小屋房形图标缺失或歧义；未输入")
+    return (left + dx + template.shape[1] // 2, top + dy + template.shape[0] // 2)
+
+
 def return_from_cabin(hwnd, image, *, logger):
     state, details = recognize_cabin_navigation(image)
     if state not in {"own_cabin", "visit_other", "visit_random"}:
@@ -237,10 +261,18 @@ def run_weekly_cabin(*, dry_run: bool, log_root: Path,
         state, details = recognize_cabin_page(frame)
         return state == "own_cabin", {**details, "state": state}
 
-    ok, image, _details = navigate_from_home(
-        hwnd, image, (200 / 2304, 235 / 1296), key="weekly_cabin_entry",
-        logger=logger, dry_run=dry_run, recognize=own_cabin, label="own-cabin",
-        click=click_ratio_logged, wait=wait_for_recognition)
+    def click_entry(hwnd, frame, _point, **kwargs):
+        point = cabin_entry_point(frame)
+        logger.event(action="cabin_entry_control", point=point)
+        click_ratio_logged(hwnd, frame, (point[0] / frame.width, point[1] / frame.height), **kwargs)
+
+    try:
+        ok, image, _details = navigate_from_home(
+            hwnd, image, None, key="weekly_cabin_entry",
+            logger=logger, dry_run=dry_run, recognize=own_cabin, label="own-cabin",
+            click=click_entry, wait=wait_for_recognition)
+    except RuntimeError as exc:
+        return stop(str(exc))
     if dry_run:
         return True, "dry-run planned cabin entry; no like or weekly record written"
     if not ok:

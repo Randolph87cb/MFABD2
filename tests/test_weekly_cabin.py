@@ -191,7 +191,7 @@ class CabinFlowTests(unittest.TestCase):
                 label = kwargs["label"]
                 if label == "cabin-home":
                     return home, image, {}
-                if label == "own-cabin":
+                if label.startswith("own-cabin-attempt-"):
                     state, details = "own_cabin", {}
                 elif label == "cabin-visit":
                     state, details = "visit_other", {}
@@ -214,6 +214,7 @@ class CabinFlowTests(unittest.TestCase):
                  patch.object(weekly_cabin, "FOURTH_STATE_ROOT", path.parent), \
                  patch("weekly_cabin.game_week_key", return_value="2026-10-26"), \
                  patch("weekly_cabin.prepare_actionable_home", return_value=(True, image, "home")), \
+                 patch("weekly_cabin.cabin_entry_point", return_value=(198, 183)), \
                  patch("weekly_cabin.wait_for_recognition", side_effect=wait), \
                  patch("weekly_cabin.click_ratio_logged", side_effect=click), \
                  patch("weekly_cabin.time.sleep"):
@@ -339,6 +340,7 @@ class CabinFlowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, \
              patch("weekly_cabin.find_game_window", return_value=123), \
              patch("weekly_cabin.prepare_actionable_home", return_value=(True, image, "home")), \
+             patch("weekly_cabin.cabin_entry_point", return_value=(198, 183)), \
              patch("reward_flow.click_client") as click:
             state_root = Path(temporary) / "state"
             ok, _ = weekly_cabin.run_weekly_cabin(dry_run=True, log_root=Path(temporary) / "logs", state_root=state_root)
