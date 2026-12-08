@@ -70,10 +70,12 @@ class LastNightTests(unittest.TestCase):
 
     def run_flow(self, root, *, fail_at=None, conflict=False, reserve_error=False,
                  complete_error=False, dry_run=False, cross_at=None, new_record=False,
-                 new_record_damage=700068622, return_ready_image=None, leave_retry_damage=None):
+                 new_record_damage=700068622, return_ready_image=None, leave_retry_damage=None,
+                 collection_path=()):
         events = []
         image = Image.new("RGB", (2304, 1296))
         states = ["collection", "field_spawn", "ready", "battle", "result", "result", "field_spawn", "home"]
+        states[0:0] = collection_path
         if new_record:
             states.insert(6, "new_record")
         if return_ready_image is not None:
@@ -94,8 +96,12 @@ class LastNightTests(unittest.TestCase):
                 700068623 if conflict and index == 5 else 700068622)
             return index != fail_at, image, dict(state=states[index], point=(1330, 360), damage=damage)
         def action(*_, key, **kwargs):
-            record = json.loads((root / "state" / f"{WEEK}.json").read_text(encoding="utf-8"))
-            self.assertEqual(record["status"], "action_pending")
+            path = root / "state" / f"{WEEK}.json"
+            if key in {"lastnight_open_collection", "lastnight_select_cartridge", "lastnight_walk_to_battle"} or key.startswith("lastnight_collection_scroll_"):
+                self.assertFalse(path.exists())
+            else:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(record["status"], "action_pending")
             events.append(key)
         def write(path, record, *, reserve):
             if reserve_error and reserve:
@@ -296,24 +302,33 @@ class LastNightTests(unittest.TestCase):
                 (ok, _), events = self.run_flow(root, fail_at=index)
                 self.assertFalse(ok)
                 self.assertLessEqual(events.count("lastnight_start_once"), 1)
+                if index < 3:
+                    self.assertFalse((root / "state" / f"{WEEK}.json").exists())
+                    continue
                 record = json.loads((root / "state" / f"{WEEK}.json").read_text(encoding="utf-8"))
                 self.assertEqual(record["status"], "action_pending")
                 with patch.object(flow, "game_week_key", return_value=WEEK), patch.object(flow, "find_game_window") as window:
                     self.assertFalse(flow.run_weekly_lastnight(dry_run=False, log_root=root / "retry", state_root=root / "state")[0])
                     window.assert_not_called()
-        for kwargs in (dict(conflict=True), dict(complete_error=True), dict(cross_at=5)):
+        for kwargs in (dict(conflict=True), dict(complete_error=True)):
             with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 self.assertFalse(self.run_flow(root, **kwargs)[0][0])
                 self.assertEqual(json.loads((root / "state" / f"{WEEK}.json").read_text(encoding="utf-8"))["status"], "action_pending")
 
     def test_dry_run_reservation_failure_and_invalid_record_do_not_input(self):
-        for kwargs in (dict(dry_run=True), dict(reserve_error=True), dict(cross_at=2)):
+        for kwargs in (dict(dry_run=True), dict(cross_at=2)):
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 _, events = self.run_flow(root, **kwargs)
                 self.assertEqual(events, [])
                 self.assertFalse((root / "state").exists())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (ok, _), events = self.run_flow(root, reserve_error=True)
+            self.assertFalse(ok)
+            self.assertNotIn("lastnight_start_once", events)
+            self.assertFalse((root / "state").exists())
         for record in ("{", [], dict(version=True, week=WEEK, status="completed"),
                        dict(version=1, week=WEEK, status="completed")):
             with tempfile.TemporaryDirectory() as temporary:

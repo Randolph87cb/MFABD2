@@ -58,6 +58,17 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
                       and left <= x <= right and top <= y <= bottom and re.fullmatch(pattern, text)]
             return points[0] if len(points) == 1 else None
 
+        def label(text, region):
+            # Titles can include help decorations; numeric fields keep one().
+            left, top, right, bottom = region
+            matches = [(x, y, actual) for x, y, actual, score in entries
+                       if score >= .90 and left <= x <= right and top <= y <= bottom and text in actual]
+            if not matches:
+                matches = [(x + left, y + top, actual)
+                           for x, y, actual, score in _texts(image.crop(region))
+                           if score >= .90 and text in actual]
+            return matches[0] if len(matches) == 1 else None
+
         bright = lambda box: float(np.mean(np.min(np.asarray(image.convert("RGB").crop(box)), axis=2) > 210)) > 0.20
         new_damage = one(r"[1-9]\d{0,2}(?:,\d{3})*", (1340, 685, 1740, 745))
         if (one("创造新纪录", (1330, 450, 1740, 530))
@@ -67,7 +78,9 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
             return "new_record", {**details, "damage": int(new_damage[2].replace(",", ""))}
         title = one("末日之书", (330, 25, 510, 90))
         back = bright((203, 49, 216, 73))
-        if one("游戏卡珍藏集", (280, 20, 550, 95)) and one("查看战场奖励", (1770, 25, 2100, 95)):
+        if (label("游戏卡珍藏集", (280, 20, 550, 95))
+                and label("查看战场奖励", (1770, 25, 2100, 95))
+                and float(np.mean(np.min(np.asarray(image.convert("RGB").crop((175, 25, 240, 95))), axis=2) > 200)) > .75):
             target = one("末日之书", (1220, 350, 1430, 800))
             if target:
                 x, y, _ = target
@@ -76,6 +89,10 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
                 if all(neighbors) and one("火力战", (1220, y - 45, 1430, y - 12)):
                     # Click the centre of the observed cartridge, away from its + button.
                     return "collection", {**details, "point": (x, y - 140)}
+            # The collection remembers its scroll position. Its header alone
+            # never authorizes selecting a partly clipped gameplay cartridge.
+            if label("战斗玩法游戏卡带", (175, 150, 1100, 1160)):
+                return "collection_scroll", details
         if (title and back and one("最高伤害", (1120, 130, 1300, 200))
                 and one("每日可获得奖励", (1830, 130, 2140, 200))
                 and one("更换出战", (1480, 1150, 1720, 1230))
@@ -123,6 +140,9 @@ def _pending_results(record, week):
         raise ValueError("pending evidence belongs to another game week")
     root = Path(record["log_root"])
     samples = [str(root / f"lastnight-result-verified-{index}.png") for index in (1, 2)]
+    missing = [sample for sample in samples if not Path(sample).is_file()]
+    if missing:
+        raise ValueError(f"unresolved weekly intent; result evidence missing={missing}; never replay (navigation recovery is not battle completion)")
     damages = []
     for sample in samples:
         with Image.open(sample) as image:
@@ -195,13 +215,9 @@ def run_weekly_lastnight(*, dry_run: bool, log_root: Path,
         reason = "末日之书原始两帧结算已复核并确认主页；未再次战斗"
         logger.event(action="stop", result="success", week=week, reason=reason)
         return True, reason
-    record = dict(version=1, week=week, status="action_pending", log_root=str(log_root),
-                  reserved_at=datetime.now(GAME_TIMEZONE).isoformat())
     if game_week_key() != week:
         return stop("进入末日之书前跨游戏周，未输入")
     try:
-        _write_record(path, record, reserve=True)
-
         def current_week():
             if game_week_key() != week:
                 raise RuntimeError("末日之书执行中跨游戏周，保留未决")
@@ -227,13 +243,29 @@ def run_weekly_lastnight(*, dry_run: bool, log_root: Path,
             return frame, details
 
         click(2030, 1125, "lastnight_open_collection")
-        image, details = wait({"collection"}, "lastnight-collection")
+        image, details = wait({"collection", "collection_scroll"}, "lastnight-collection")
+        for attempt in range(3):
+            if details["state"] == "collection":
+                break
+            current_week()
+            swipe_ratio_logged(hwnd, image, (.80, .78), (.80, .40),
+                               key=f"lastnight_collection_scroll_{attempt + 1}", duration=1.0, logger=logger)
+            image, details = wait({"collection", "collection_scroll"}, f"lastnight-collection-scroll-{attempt + 1}")
+        if details["state"] != "collection":
+            raise RuntimeError("末日之书卡带未完整露出，未选择或开战")
         click(*details["point"], "lastnight_select_cartridge")
         image, _ = wait({"field_spawn"}, "lastnight-spawn")
         current_week()
         swipe_ratio_logged(hwnd, image, (1800 / 2304, 350 / 1296), (1800 / 2304, 350 / 1296),
                            key="lastnight_walk_to_battle", duration=2.0, logger=logger)
         image, _ = wait({"ready"}, "lastnight-ready")
+        # Navigation can be retried after a confirmed return home. Reserve only
+        # the irreversible action, immediately before dispatch, never on entry.
+        current_week()
+        record = dict(version=1, week=week, status="action_pending", log_root=str(log_root.resolve()),
+                      source=str(logger.save_image(image, "lastnight-battle-source.png").resolve()),
+                      reserved_at=datetime.now(GAME_TIMEZONE).isoformat())
+        _write_record(path, record, reserve=True)
         click(1940, 1190, "lastnight_start_once")
         image, details = wait({"battle", "result"}, "lastnight-battle", 90)
         if details["state"] == "battle":

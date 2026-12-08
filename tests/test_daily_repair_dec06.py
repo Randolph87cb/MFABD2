@@ -130,7 +130,7 @@ class RetainedRepairTests(unittest.TestCase):
 
     def test_exhausted_exchange_pool_does_not_open_confirmation(self):
         image = Image.new("RGB", (100, 60))
-        with patch.object(activity, "_read_texts_at", return_value=(["剩余数量：", "•", "0/195"], {})), \
+        with patch.object(activity, "_exchange_remaining", return_value=((0, 195), {})), \
                 patch.object(activity, "click_ratio_logged") as click:
             ok, _, reason = activity._handle_token_exchange(123, image, logger=MagicMock(), dry_run=False)
         self.assertFalse(ok)

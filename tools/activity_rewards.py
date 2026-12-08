@@ -778,14 +778,33 @@ def _token_exchange_retry_allowed(
     return same_activity
 
 
+def _exchange_remaining(image: Image.Image) -> tuple[tuple[int, int] | None, dict[str, Any]]:
+    x, y, width, height = EXCHANGE_REMAINING_REGION
+    crop = image.crop((round(image.width * x), round(image.height * y),
+                       round(image.width * (x + width)), round(image.height * (y + height))))
+    try:
+        _matches, observations = read_controls(crop, {})
+    except ValueError as exc:
+        return None, {"error": str(exc)}
+    # An isolated complete field, including its caption and denominator. Never
+    # extract a zero from reward tiles or accept low-confidence numeric OCR.
+    text = re.sub(r"[\s•·]+", "", "".join(entry["text"] for entry in observations))
+    match = re.fullmatch(r"剩[余餘][数數]量[:：]?(0|[1-9][0-9]*)[/／]([1-9][0-9]*)", text)
+    value = None
+    if match and all(entry["score"] >= .95 for entry in observations):
+        numerator, denominator = map(int, match.groups())
+        if numerator <= denominator:
+            value = (numerator, denominator)
+    return value, {"text": text, "observations": observations, "remaining": value}
+
+
 def _handle_token_exchange(
     hwnd: int, image: Image.Image, *, logger: RunLogger, dry_run: bool
 ) -> tuple[bool, Image.Image, str]:
-    texts, evidence = _read_texts_at(image, EXCHANGE_REMAINING_REGION)
-    remaining = re.sub(r"[\s•·]+", "", "".join(texts))
-    if re.fullmatch(r"剩[余餘][数數]量[:：]?0[/／][1-9][0-9]*", remaining):
+    remaining, evidence = _exchange_remaining(image)
+    if remaining is not None and remaining[0] == 0:
         logger.event(action="exchange_pool_exhausted", details=evidence)
-        return False, image, "活动兑换池剩余数量为 0，未点击兑换或刷新"
+        return False, image, "deferred:活动兑换池剩余数量为 0，未点击兑换或刷新"
     balance, details = _activity_token_balance(image)
     logger.event(action="recognize_exchange_token_balance", balance=balance, details=details)
     if balance is None:
@@ -1364,6 +1383,8 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
     swipes = 0
     reentries = 0
     action_hits: dict[str, int] = {}
+    deferred: list[str] = []
+    deferred_cards: list[tuple[float, Image.Image]] = []
     for cycle in range(1, MAX_SCAN_CYCLES + 1):
         is_page, page_details = _is_activity_page(image)
         logger.event(
@@ -1378,9 +1399,18 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             return False, reason
 
         all_badges = find_red_exclamation_badges(image, ACTIVITY_LIST_BADGE_REGION)
-        badges = _visible_activity_badges(all_badges)
+        visible_badges = _visible_activity_badges(all_badges)
+        def deferred_here(badge):
+            y = float(badge["center"][1])
+            for old_y, source in deferred_cards:
+                # Suppress only this viewport's unchanged card list. A scroll
+                # invalidates these positions; names can repeat across cards.
+                if abs(y - old_y) <= .005 and not _activity_list_visual_progress(source, image)[0]:
+                    return True
+            return False
+        badges = [badge for badge in visible_badges if not deferred_here(badge)]
         logger.event(action="scan_activity_badges", cycle=cycle, count=len(badges), badges=badges,
-                     clipped=len(all_badges) - len(badges))
+                     clipped=len(all_badges) - len(visible_badges), deferred=len(visible_badges) - len(badges))
         if badges:
             selected, image, reason = _click_marked_activity(
                 hwnd, image, badges[0], logger=logger, dry_run=False,
@@ -1405,12 +1435,17 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             )
             if not ok:
                 logger.failure(reason)
+                if kind == "token_exchange" and reason.startswith("deferred:"):
+                    deferred.append(reason)
+                    deferred_cards.append((float(badges[0]["center"][1]), image.copy()))
+                    logger.event(action="activity_deferred", reason=reason, cycle=cycle)
+                    continue
                 return False, reason
             completed += 1
             continue
 
         at_end, end_details = _activity_list_at_end(image)
-        if all_badges:
+        if len(all_badges) > len(visible_badges):
             at_end = False  # A clipped marked card still requires inspection.
         logger.event(
             action="recognize_activity_list_end",
@@ -1419,6 +1454,15 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             details=end_details,
         )
         if at_end:
+            if deferred:
+                # Check independent activities first, then preserve the original
+                # unresolved pool and its badge; navigation is not completion.
+                returned, home_reason = return_to_home(
+                    hwnd, logger=logger, recognize_source=_is_activity_page, source_name="活动页面")
+                reason = "; ".join(dict.fromkeys(deferred)) + f"；其他活动已扫描；{home_reason}"
+                logger.event(action="activity_deferred_scan_finished", returned_home=returned, reason=reason)
+                logger.failure(reason)
+                return False, reason
             finished, reason = _finish_at_home(
                 hwnd,
                 logger=logger,
@@ -1516,6 +1560,7 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             swipes += 1
             time.sleep(POLL_INTERVAL)
             image = safe_capture_client(hwnd, logger=logger)
+            deferred_cards.clear()
             if not _is_activity_page(image)[0]:
                 reason = "activity title was lost while scrolling the activity list"
                 logger.failure(reason)
