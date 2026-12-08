@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 
 DEFAULT_POLL_DELAYS = (1.0, 2.0, 3.0, 5.0, 8.0)
+MAX_NON_DOWNLOAD_WAIT = 600.0
 
 
 @dataclass

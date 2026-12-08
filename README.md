@@ -23,7 +23,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_daily_task.ps1
 ```
 
 安装脚本会创建项目内 `.venv`、安装 `requirements.txt`，并注册每天 `08:30` 运行的
-`BrownDust2DailyAutomation`。网络检查仍会无限等待网络恢复，不设置任务执行时限。
+`BrownDust2DailyAutomation`。正式日常的单步等待最多 10 分钟，包括网络检查、登录加载、
+返回主页和领奖确认。已识别的游戏下载可持续等待，计划任务没有整轮执行时限。
 
 Codex CLI 在每次运行时重新读取系统和用户保存的 PATH，按 PATH 顺序选择默认 CLI，
 避免计划任务继承旧环境后继续调用旧版本。更新命令行 CLI 或调整 PATH 后，下次运行即可生效。

@@ -21,7 +21,7 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from adaptive_wait import AdaptivePoll
+from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT
 from enter_game import capture_client, recognize_home_screen
 from home_notifications import detect_home_reward_notification
 from game_text_recognition import (
@@ -64,7 +64,7 @@ WM_KEYUP = 0x0101
 VK_H = 0x48
 VK_P = 0x50
 SW_SHOWNOACTIVATE = 4
-UNBOUNDED_LOADING_STATES = {"loading", "restaurant_loading"}
+LOADING_STATES = {"loading", "restaurant_loading"}
 MAX_OVERLAY_DISMISSALS = 6
 
 CLICK_POINTS = {
@@ -1162,7 +1162,9 @@ def wait_for_state(
 ) -> tuple[str, Image.Image]:
     # Kept for caller compatibility; polling now follows the shared adaptive schedule.
     _ = interval
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     last_state = "unknown"
     last_image: Image.Image | None = None
     sample = 0
@@ -1188,9 +1190,11 @@ def wait_for_state(
         if state in expected:
             return state, image
         now = time.monotonic()
-        if state in UNBOUNDED_LOADING_STATES:
-            deadline = now + timeout
-        elif now >= deadline:
+        if state in LOADING_STATES:
+            deadline = min(now + timeout, limit)
+        if now >= deadline:
+            logger.event(action="wait_timeout", label=label, seconds=round(now - started),
+                         state=state, screenshot=str(image_path))
             break
         delay = poll.next_delay(remaining=deadline - now)
         logger.event(
@@ -1199,7 +1203,7 @@ def wait_for_state(
             sample=sample,
             state=state,
             next_check_seconds=delay,
-            timeout_suspended=state in UNBOUNDED_LOADING_STATES,
+            loading=state in LOADING_STATES,
         )
         time.sleep(delay)
     if last_image is None:
@@ -1311,7 +1315,9 @@ def click_with_fixed_retry(
         if dry_run:
             return True, current_state, current_image, f"dry-run planned {description}"
 
-        deadline = time.monotonic() + verify_timeout
+        started = time.monotonic()
+        limit = started + MAX_NON_DOWNLOAD_WAIT
+        deadline = min(started + verify_timeout, limit)
         poll = AdaptivePoll()
         sample = 0
         greatest_visual_difference = 0.0
@@ -1364,7 +1370,7 @@ def click_with_fixed_retry(
             ):
                 greatest_visual_difference = visual_difference
                 visual_transition_detected = True
-                deadline = time.monotonic() + verify_timeout
+                deadline = min(time.monotonic() + verify_timeout, limit)
                 poll.reset()
                 logger.event(
                     action="visual_transition_progress",
@@ -1376,8 +1382,8 @@ def click_with_fixed_retry(
                     verify_timeout=verify_timeout,
                 )
                 continue
-            if current_state in UNBOUNDED_LOADING_STATES:
-                deadline = time.monotonic() + verify_timeout
+            if current_state in LOADING_STATES:
+                deadline = min(time.monotonic() + verify_timeout, limit)
                 continue
             if current_state in {"unknown", "ambiguous_home"} and wait_on_unknown_transition:
                 logger.event(
@@ -1498,11 +1504,12 @@ def run_free_gacha(
     result_back_target: str | None = None
     overlay_dismissals = 0
     last_progress_at = time.monotonic()
+    wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_state: str | None = None
     step = 0
     loading_poll = AdaptivePoll()
 
-    while time.monotonic() - last_progress_at < timeout:
+    while time.monotonic() < min(last_progress_at + timeout, wait_limit):
         step += 1
         try:
             image = safe_capture_client(hwnd, logger=logger)
@@ -1548,6 +1555,7 @@ def run_free_gacha(
         if result_back_target is not None and state == "gacha_page":
             logger.event(action="target_complete", target=result_back_target)
             target_index += 1
+            wait_limit = time.monotonic() + MAX_NON_DOWNLOAD_WAIT
             result_back_target = None
             last_progress_at = time.monotonic()
             logger.event(
@@ -1824,7 +1832,10 @@ def run_free_gacha(
         logger.event(action="stop", result="error", reason=reason, screenshot=str(image_path))
         return ActionResult(state, "stop", reason)
 
-    reason = f"free gacha made no progress for {timeout:.0f}s"
+    reason = (
+        f"free gacha exceeded {MAX_NON_DOWNLOAD_WAIT:.0f}s without completing a target"
+        if time.monotonic() >= wait_limit else f"free gacha made no progress for {timeout:.0f}s"
+    )
     logger.failure(reason)
     logger.event(action="stop", result="error", reason=reason)
     return ActionResult("timeout", "stop", reason)

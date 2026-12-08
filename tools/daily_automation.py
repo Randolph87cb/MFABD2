@@ -26,7 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from enter_game import TOUCH_CLICK, recognize_entry_state  # noqa: E402
-from adaptive_wait import AdaptivePoll  # noqa: E402
+from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT  # noqa: E402
 from free_gacha import (  # noqa: E402
     CLICK_POINTS,
     MAX_OVERLAY_DISMISSALS,
@@ -116,7 +116,6 @@ DAILY_READY_STATES = {
     "restaurant_regular_customer_notes",
 }
 ENTRY_WAITING_STATES = {
-    "download_waiting",
     "google_auth_loading",
     "loading_title",
     "startup_waiting",
@@ -312,10 +311,15 @@ def wait_for_network(
     timeout: float | None,
     request_timeout: float = 5.0,
 ) -> bool:
-    deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
+    timeout = min(timeout, MAX_NON_DOWNLOAD_WAIT) if timeout and timeout > 0 else MAX_NON_DOWNLOAD_WAIT
+    deadline = time.monotonic() + timeout
     poll = AdaptivePoll()
     attempt = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.event("network", "error", f"等待 Google 网络连接已达 {timeout:.0f} 秒")
+            return False
         attempt += 1
         try:
             request = urllib.request.Request(
@@ -324,7 +328,7 @@ def wait_for_network(
             )
             proxy_handler = urllib.request.ProxyHandler(current_proxy_settings())
             opener = urllib.request.build_opener(proxy_handler)
-            with opener.open(request, timeout=request_timeout) as response:
+            with opener.open(request, timeout=min(request_timeout, remaining)) as response:
                 status = response.getcode()
             if status == 204:
                 logger.event(
@@ -340,12 +344,9 @@ def wait_for_network(
         except (OSError, urllib.error.URLError) as exc:
             error = repr(exc)
 
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            logger.event("network", "error", f"等待 Google 网络连接超过 {timeout:.0f} 秒")
-            return False
-
-        remaining = None if deadline is None else deadline - now
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
         delay = poll.next_delay(remaining=remaining)
         logger.event(
             "network",
@@ -689,6 +690,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         return False, reason
 
     last_progress_at = time.monotonic()
+    wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_context: tuple[str, str] | None = None
     step = 0
     touch_attempt = 0
@@ -703,7 +705,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     google_account_clicked = False
     iap_error_acknowledged = False
     poll = AdaptivePoll()
-    while time.monotonic() - last_progress_at < timeout:
+    while time.monotonic() < min(last_progress_at + timeout, wait_limit):
         if not audio_muted and time.monotonic() >= next_mute_attempt:
             mute_attempt += 1
             audio_muted = mute_game_audio(logger, attempt=mute_attempt)
@@ -909,6 +911,13 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 logger.failure(reason)
                 return False, reason
             continue
+        if entry_state == "download_waiting":
+            download_confirm_attempts = 0
+            last_progress_at = time.monotonic()
+            wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
+            logger.event(action="wait_entry_download", screenshot=str(path), entry_details=entry_details)
+            time.sleep(poll.next_delay())
+            continue
         if state == "loading":
             last_progress_at = time.monotonic()
             time.sleep(poll.next_delay())
@@ -980,7 +989,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             last_progress_at = time.monotonic()
             logger.event(
                 action="wait_entry_state",
-                reason="startup, loading, or download work is still in progress",
+                reason="startup or login is still waiting",
                 screenshot=str(path),
                 entry_details=entry_details,
             )
@@ -1050,7 +1059,10 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         )
         time.sleep(poll.next_delay())
 
-    reason = f"game entry made no progress for {timeout:.0f} seconds"
+    reason = (
+        f"game entry exceeded {MAX_NON_DOWNLOAD_WAIT:.0f}s without reaching the scene or a verified download"
+        if time.monotonic() >= wait_limit else f"game entry made no progress for {timeout:.0f} seconds"
+    )
     logger.failure(reason)
     return False, reason
 
@@ -1068,12 +1080,13 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         return False, reason
 
     last_progress_at = time.monotonic()
+    wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_state: str | None = None
     loading_transition_pending = False
     overlay_dismissals = 0
     step = 0
     poll = AdaptivePoll()
-    while time.monotonic() - last_progress_at < timeout:
+    while time.monotonic() < min(last_progress_at + timeout, wait_limit):
         step += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
@@ -1306,7 +1319,10 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             stall_timeout=timeout,
         )
 
-    reason = f"returning home made no progress for {timeout:.0f} seconds"
+    reason = (
+        f"returning home exceeded {MAX_NON_DOWNLOAD_WAIT:.0f}s without reaching home"
+        if time.monotonic() >= wait_limit else f"returning home made no progress for {timeout:.0f} seconds"
+    )
     logger.failure(reason)
     return False, reason
 
@@ -1856,7 +1872,7 @@ def main() -> None:
         "--network-timeout",
         type=float,
         default=0.0,
-        help="Google connectivity wait limit in seconds; 0 waits indefinitely",
+        help="Google connectivity wait in seconds, up to 600 (0 uses 600)",
     )
     parser.add_argument("--project-root", type=Path, default=PROJECT_ROOT)
     args = parser.parse_args()

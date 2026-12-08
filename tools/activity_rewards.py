@@ -30,6 +30,7 @@ from game_text_recognition import (
 from home_notifications import detect_home_reward_notification, find_red_exclamation_badges
 from open_game import find_game_window
 from activity_targets import read_controls, center as target_center, unique_target, adjacent_toggle
+from adaptive_wait import MAX_NON_DOWNLOAD_WAIT
 from reward_flow import click_ratio_logged as _click_ratio_logged, navigate_from_home, prepare_actionable_home, return_to_home, swipe_ratio_logged
 
 
@@ -70,6 +71,7 @@ ACTIVITY_LIST_END_REGION = (0.168, 0.550, 0.105, 0.210)
 # Read the complete detail panel, including titles below the artwork. Exclude
 # the left card list so its event name cannot masquerade as the selected detail.
 ACTIVITY_DETAIL_IDENTITY_REGION = (0.285, 0.245, 0.565, 0.515)
+EXCHANGE_REMAINING_REGION = (0.525, 0.281, 0.135, 0.035)
 # Current-client calibration: identify this activity from the single-exchange
 # button on the left.  The adjacent batch button dynamically uses the largest
 # available exchange count, so prefer it whenever the fixed top-right balance
@@ -585,7 +587,9 @@ def _wait_for_image(
     predicate: Callable[[Image.Image], bool],
     timeout: float = STEP_TIMEOUT,
 ) -> tuple[bool, Image.Image]:
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     sample = 0
     while True:
         image = safe_capture_client(hwnd, logger=logger)
@@ -601,12 +605,14 @@ def _wait_for_image(
         )
         if found:
             return True, image
-        # Network waits are unbounded; a loading frame never permits a retry.
+        now = time.monotonic()
         if classify_state(image)[0] in {"loading", "restaurant_loading"}:
-            deadline = time.monotonic() + timeout
-        if time.monotonic() >= deadline:
+            deadline = min(now + timeout, limit)
+        if now >= deadline:
+            logger.event(action="wait_timeout", label=label, seconds=round(now - started),
+                         screenshot=str(path))
             return False, image
-        time.sleep(POLL_INTERVAL)
+        time.sleep(min(POLL_INTERVAL, deadline - now))
 
 
 def _dismiss_settlements(
@@ -775,6 +781,11 @@ def _token_exchange_retry_allowed(
 def _handle_token_exchange(
     hwnd: int, image: Image.Image, *, logger: RunLogger, dry_run: bool
 ) -> tuple[bool, Image.Image, str]:
+    texts, evidence = _read_texts_at(image, EXCHANGE_REMAINING_REGION)
+    remaining = re.sub(r"[\s•·]+", "", "".join(texts))
+    if re.fullmatch(r"剩[余餘][数數]量[:：]?0[/／][1-9][0-9]*", remaining):
+        logger.event(action="exchange_pool_exhausted", details=evidence)
+        return False, image, "活动兑换池剩余数量为 0，未点击兑换或刷新"
     balance, details = _activity_token_balance(image)
     logger.event(action="recognize_exchange_token_balance", balance=balance, details=details)
     if balance is None:

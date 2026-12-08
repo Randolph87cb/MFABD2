@@ -299,16 +299,16 @@ class MamonoPreparationTests(unittest.TestCase):
             self.assertFalse(season.run_mamono_preparation_recheck(dry_run=False, log_root=Path(directory))[0])
         self.assertEqual(points[1], expected)
 
-    def test_season_wait_keeps_network_loading_unbounded(self):
+    def test_season_wait_times_out_at_the_loading_limit_without_input(self):
         frame = self.frames["mamono-loading"]
         with patch.object(season, "classify_state", return_value=("loading", {})), \
                 patch("reward_flow.safe_capture_client", return_value=frame), \
-                patch("reward_flow.time.monotonic", side_effect=[0, 1000]), \
+                patch("reward_flow.time.monotonic", side_effect=[0, 600]), \
                 patch("reward_flow.time.sleep"), patch.object(season, "click_ratio_logged") as click:
             ok, _, _ = season._wait_for_season_recognition(
                 123, logger=MagicMock(), label="network", timeout=1,
                 recognize=MagicMock(side_effect=[(False, {}), (True, {})]))
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         click.assert_not_called()
 
 

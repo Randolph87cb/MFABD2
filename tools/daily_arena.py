@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from adaptive_wait import AdaptivePoll
+from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT
 from free_gacha import (
     MAX_OVERLAY_DISMISSALS,
     RunLogger,
@@ -460,10 +460,11 @@ def enter_arena_from_plaza(*, dry_run: bool, log_root: Path) -> tuple[bool, str]
     card_attempts = 1
     stall_timeout = 150.0
     last_progress_at = time.monotonic()
+    wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_state = "arena_cartridge_bar"
     previous_image = gameplay_image
     poll = AdaptivePoll()
-    while time.monotonic() - last_progress_at < stall_timeout:
+    while time.monotonic() < min(last_progress_at + stall_timeout, wait_limit):
         time.sleep(poll.next_delay())
         current = safe_capture_client(hwnd, logger=logger)
         current_state, current_details = classify_state(current)
@@ -583,7 +584,10 @@ def enter_arena_from_plaza(*, dry_run: bool, log_root: Path) -> tuple[bool, str]
         logger.failure(reason)
         return False, reason
 
-    reason = "arena cartridge transition made no progress for 150 seconds"
+    reason = (
+        f"arena cartridge transition exceeded {MAX_NON_DOWNLOAD_WAIT:.0f} seconds"
+        if time.monotonic() >= wait_limit else "arena cartridge transition made no progress for 150 seconds"
+    )
     logger.failure(reason)
     return False, reason
 
@@ -712,7 +716,9 @@ def wait_and_close_repeat_result(
         logger.failure(reason)
         return False, reason
 
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     sample = 0
     poll = AdaptivePoll()
     while time.monotonic() < deadline:
@@ -741,10 +747,8 @@ def wait_and_close_repeat_result(
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
         if state != "arena_repeat_battle_result":
-            # Network loading remains unbounded, including while waiting for
-            # the delayed repeat overlay above the first victory frame.
             if state in {"loading", "restaurant_loading"}:
-                deadline = time.monotonic() + timeout
+                deadline = min(time.monotonic() + timeout, limit)
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -767,7 +771,7 @@ def wait_and_close_repeat_result(
             logger.failure(reason)
         return ok, reason
 
-    reason = f"arena repeated-battle result timed out after {timeout:.0f} seconds"
+    reason = f"arena repeated-battle result timed out after {time.monotonic() - started:.0f} seconds"
     logger.failure(reason)
     logger.event(action="stop", result="error", reason=reason)
     return False, reason
@@ -787,7 +791,9 @@ def leave_arena_victory(
         logger.failure(reason)
         return False, reason
 
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     sample = 0
     poll = AdaptivePoll()
     while time.monotonic() < deadline:
@@ -813,7 +819,7 @@ def leave_arena_victory(
             return True, reason
         if state != "arena_victory_result":
             if state in {"loading", "restaurant_loading"}:
-                deadline = time.monotonic() + timeout
+                deadline = min(time.monotonic() + timeout, limit)
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -843,7 +849,7 @@ def leave_arena_victory(
             logger.failure(reason)
         return ok, reason
 
-    reason = f"arena victory result timed out after {timeout:.0f} seconds"
+    reason = f"arena victory result timed out after {time.monotonic() - started:.0f} seconds"
     logger.failure(reason)
     logger.event(action="stop", result="error", reason=reason)
     return False, reason
@@ -864,7 +870,9 @@ def confirm_optional_rank_change(
         return False, reason
 
     stable_states = {"arena_lobby", "plaza", "real_home", "arena_cartridge_collection"}
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     sample = 0
     poll = AdaptivePoll()
     while time.monotonic() < deadline:
@@ -886,7 +894,7 @@ def confirm_optional_rank_change(
             return True, reason
         if state != "arena_rank_change":
             if state in {"loading", "restaurant_loading"}:
-                deadline = time.monotonic() + timeout
+                deadline = min(time.monotonic() + timeout, limit)
             time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
             continue
 
@@ -906,7 +914,7 @@ def confirm_optional_rank_change(
             logger.failure(reason)
         return ok, reason
 
-    reason = f"arena post-victory state timed out after {timeout:.0f} seconds"
+    reason = f"arena post-victory state timed out after {time.monotonic() - started:.0f} seconds"
     logger.failure(reason)
     logger.event(action="stop", result="error", reason=reason)
     return False, reason

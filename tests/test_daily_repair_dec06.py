@@ -110,21 +110,32 @@ class RetainedRepairTests(unittest.TestCase):
             self.assertFalse(activity._click_marked_activity(
                 123, image, {"center": (.2, .3)}, logger=MagicMock(), dry_run=False)[0])
 
-    def test_activity_network_loading_has_no_time_limit_or_extra_input(self):
+    def test_activity_network_loading_stops_at_ten_minutes_without_extra_input(self):
         image = Image.new("RGB", (100, 60))
         clock = [0.0]
         def capture(*args, **kwargs):
             clock[0] += 100
             return image
-        predicate = MagicMock(side_effect=[False, False, False, True])
+        predicate = MagicMock(return_value=False)
+        logger = MagicMock()
         with patch.object(activity, "safe_capture_client", side_effect=capture), \
                 patch.object(activity, "classify_state", return_value=("loading", {})), \
                 patch.object(activity.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(activity.time, "sleep"), patch.object(activity, "click_ratio_logged") as click:
-            self.assertTrue(activity._wait_for_image(
-                123, logger=MagicMock(), label="network", predicate=predicate, timeout=1)[0])
-            self.assertGreater(clock[0], 300)
+            self.assertFalse(activity._wait_for_image(
+                123, logger=logger, label="network", predicate=predicate, timeout=1)[0])
+            self.assertEqual(clock[0], 600)
+            self.assertEqual(logger.event.call_args.kwargs["action"], "wait_timeout")
             click.assert_not_called()
+
+    def test_exhausted_exchange_pool_does_not_open_confirmation(self):
+        image = Image.new("RGB", (100, 60))
+        with patch.object(activity, "_read_texts_at", return_value=(["剩余数量：", "•", "0/195"], {})), \
+                patch.object(activity, "click_ratio_logged") as click:
+            ok, _, reason = activity._handle_token_exchange(123, image, logger=MagicMock(), dry_run=False)
+        self.assertFalse(ok)
+        self.assertIn("剩余数量为 0", reason)
+        click.assert_not_called()
 
     def test_old_pending_arena_is_readonly_before_window_lookup(self):
         with tempfile.TemporaryDirectory() as temporary:

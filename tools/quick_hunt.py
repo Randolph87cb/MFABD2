@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from adaptive_wait import AdaptivePoll
+from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT
 from free_gacha import (
     RunLogger,
     _click_ratio,
@@ -625,15 +625,19 @@ def _wait_out_loading(
 ) -> tuple[str, Image.Image]:
     poll = AdaptivePoll()
     attempt = 0
+    deadline = time.monotonic() + MAX_NON_DOWNLOAD_WAIT
     while state == "loading":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.event(action="wait_timeout", label=label, seconds=MAX_NON_DOWNLOAD_WAIT, state=state)
+            break
         attempt += 1
-        delay = poll.next_delay()
+        delay = poll.next_delay(remaining=remaining)
         logger.event(
             action="wait_loading_delay",
             label=label,
             attempt=attempt,
             next_check_seconds=delay,
-            timeout_suspended=True,
         )
         time.sleep(delay)
         image = safe_capture_client(hwnd, logger=logger)

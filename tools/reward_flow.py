@@ -8,7 +8,7 @@ from typing import Any
 
 from PIL import Image
 
-from adaptive_wait import AdaptivePoll
+from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT
 from free_gacha import CLICK_POINTS, RunLogger, classify_state, safe_capture_client
 from game_text_recognition import (
     LabelRecognitionSession,
@@ -285,7 +285,9 @@ def wait_for_recognition(
     timeout: float = 20.0,
 ) -> tuple[bool, Image.Image, dict[str, Any]]:
     """Poll one step until its text recognizer succeeds or its own timeout expires."""
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
     poll = AdaptivePoll()
     last_image: Image.Image | None = None
     last_details: dict[str, Any] = {}
@@ -309,8 +311,10 @@ def wait_for_recognition(
             return True, image, details
         now = time.monotonic()
         if details.get("network_loading"):
-            deadline = now + timeout
+            deadline = min(now + timeout, limit)
         if now >= deadline:
+            logger.event(action="wait_timeout", label=label, seconds=round(now - started),
+                         screenshot=str(screenshot))
             return False, image, details
         time.sleep(poll.next_delay(remaining=deadline - now))
 

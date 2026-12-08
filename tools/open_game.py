@@ -10,6 +10,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from adaptive_wait import MAX_NON_DOWNLOAD_WAIT
 from win32_dpi import enable_dpi_awareness
 
 
@@ -88,14 +89,10 @@ def _stop_stalled_starter(process: subprocess.Popen[bytes]) -> None:
         return
 
 
-def _starter_log_message(
+def _new_starter_log_data(
     previous: tuple[tuple[str, int, int], ...],
     current: tuple[tuple[str, int, int], ...],
-    messages: tuple[bytes, ...],
-    *,
-    terminal: bool = False,
-) -> Path | None:
-    """Match this attempt's records in the starter's XOR-obfuscated hex log."""
+):
     old = {name: (size, modified) for name, size, modified in previous}
     for name, size, modified in current:
         if old.get(name) == (size, modified):
@@ -111,6 +108,18 @@ def _starter_log_message(
         except (OSError, UnicodeError, ValueError):
             # A partial write is not evidence of failure; keep waiting.
             continue
+        yield path, data
+
+
+def _starter_log_message(
+    previous: tuple[tuple[str, int, int], ...],
+    current: tuple[tuple[str, int, int], ...],
+    messages: tuple[bytes, ...],
+    *,
+    terminal: bool = False,
+) -> Path | None:
+    """Match this attempt's records in the starter's XOR-obfuscated hex log."""
+    for path, data in _new_starter_log_data(previous, current):
         # Each logger call resets the key, so records need not share alignment.
         for message in messages:
             for offset in range(len(STARTER_LOG_XOR_KEY)):
@@ -122,6 +131,28 @@ def _starter_log_message(
                 if matched:
                     return path
     return None
+
+
+def _starter_is_downloading(previous, current) -> bool:
+    """Use the last explicit payload download event from this launcher attempt."""
+    starts = (b"OnDownloadStarted: file:", b"Download Start: URL:", b"Download Start. try:")
+    stops = (b"OnDownloadComplete:", b"OnGameDownloadComplete", b"Download Complete:",
+             b"Download Complete.", b"Download Fail", b"Download Error",
+             b"Download Cancel", b"OnDownloadError")
+    latest = ("", -1, False)
+    for path, data in _new_starter_log_data(previous, current):
+        # The timestamp is in the file name when the launcher rotates logs.
+        for downloading, markers in ((True, starts), (False, stops)):
+            for marker in markers:
+                for offset in range(len(STARTER_LOG_XOR_KEY)):
+                    encoded = bytes(
+                        value ^ STARTER_LOG_XOR_KEY[(offset + i) % len(STARTER_LOG_XOR_KEY)]
+                        for i, value in enumerate(marker)
+                    )
+                    index = data.rfind(encoded)
+                    if index >= 0 and (path.name, index) > latest[:2]:
+                        latest = (path.name, index, downloading)
+    return latest[2]
 
 
 def _starter_disk_space_failure(
@@ -154,6 +185,7 @@ def open_game(timeout: float = 90.0) -> int:
     if not STARTER.exists():
         raise FileNotFoundError(f"starter not found: {STARTER}")
 
+    wait_limit = time.monotonic() + MAX_NON_DOWNLOAD_WAIT
     for _attempt in range(1, STARTER_ATTEMPTS + 1):
         attempt_logs = log_activity = _starter_log_activity()
         process = subprocess.Popen(
@@ -164,6 +196,7 @@ def open_game(timeout: float = 90.0) -> int:
         )
 
         last_activity = time.monotonic()
+        downloading = False
         while True:
             hwnd = find_game_window()
             if hwnd:
@@ -181,7 +214,11 @@ def open_game(timeout: float = 90.0) -> int:
                     )
                 log_activity = current_log_activity
                 last_activity = time.monotonic()
-            elif time.monotonic() - last_activity >= timeout:
+                downloading = _starter_is_downloading(attempt_logs, current_log_activity)
+            now = time.monotonic()
+            if downloading:
+                wait_limit = now + MAX_NON_DOWNLOAD_WAIT
+            elif now >= min(last_activity + timeout, wait_limit):
                 elevation_log = _starter_elevation_block(attempt_logs, current_log_activity)
                 if elevation_log is not None:
                     _stop_stalled_starter(process)
@@ -191,6 +228,9 @@ def open_game(timeout: float = 90.0) -> int:
                         "complete the official launcher update interactively before retrying "
                         f"(log: {elevation_log})",
                     )
+                if now >= wait_limit:
+                    _stop_stalled_starter(process)
+                    raise TimeoutError(f"game window not found after {MAX_NON_DOWNLOAD_WAIT:.0f}s of launcher wait")
                 break
             time.sleep(1)
 

@@ -92,7 +92,7 @@ class NavigationTransitionTests(unittest.TestCase):
     def test_network_loading_extends_wait_without_input(self):
         image = Image.new("RGB", (100, 60))
         with patch.object(flow, "safe_capture_client", return_value=image), \
-                patch.object(flow.time, "monotonic", side_effect=[0, 1000]), \
+                patch.object(flow.time, "monotonic", side_effect=[0, 100]), \
                 patch.object(flow.time, "sleep"), patch.object(flow, "click_ratio_logged") as click:
             ok, _, _ = flow.wait_for_recognition(
                 123, logger=MagicMock(), label="network", timeout=1,

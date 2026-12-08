@@ -782,6 +782,26 @@ class PositionedTextRecognitionTests(unittest.TestCase):
 
 
 class OpenGameTests(unittest.TestCase):
+    def test_starter_download_exception_uses_latest_payload_event(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            log = root / "starter-20261208_083008.log"
+            key = open_game_module.STARTER_LOG_XOR_KEY
+
+            def activity(*records):
+                data = b"".join(bytes(value ^ key[i % len(key)] for i, value in enumerate(record))
+                                for record in records)
+                log.write_text(data.hex(), encoding="ascii")
+                return open_game_module._starter_log_activity()
+
+            with patch.object(open_game_module, "STARTER_LOG_DIR", root):
+                config = b"try config download. try_cnt:1"
+                start = b"OnDownloadStarted: file:/game.diff"
+                complete = b"OnDownloadComplete: file:/game.diff"
+                self.assertFalse(open_game_module._starter_is_downloading((), activity(config)))
+                self.assertTrue(open_game_module._starter_is_downloading((), activity(config, start)))
+                self.assertFalse(open_game_module._starter_is_downloading((), activity(start, complete)))
+
     def test_starter_log_activity_extends_window_wait(self) -> None:
         clock = [0.0]
         windows = iter((0, 0, 0, 123))
@@ -1178,6 +1198,55 @@ class DailyAutomationStateTests(unittest.TestCase):
 
 
 class DailyAutomationEntryRecognitionTests(unittest.TestCase):
+    def test_return_home_reports_persistent_loading_without_input(self):
+        image = Image.new("RGB", (100, 60))
+        clock = [0.0]
+
+        def sleep(_seconds):
+            clock[0] += 100
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("builtins.print"),
+            patch("open_game.find_game_window", return_value=123),
+            patch("daily_automation.time.monotonic", side_effect=lambda: clock[0]),
+            patch("daily_automation.time.sleep", side_effect=sleep),
+            patch("daily_automation.safe_capture_client", return_value=image),
+            patch("daily_automation.classify_state", return_value=("loading", {})),
+            patch("daily_automation.recognize_settlement_page", return_value=("unknown", {})),
+            patch("daily_automation.click_with_fixed_retry") as click,
+        ):
+            ok, reason = ensure_home(timeout=120, log_root=Path(temporary))
+        self.assertFalse(ok)
+        self.assertIn("600s", reason)
+        self.assertEqual(clock[0], 600)
+        click.assert_not_called()
+
+    def test_only_verified_download_can_extend_entry_past_ten_minutes(self):
+        image = Image.new("RGB", (100, 60))
+        for entry_state, expected in (("download_waiting", True), ("startup_waiting", False)):
+            with self.subTest(entry_state=entry_state), tempfile.TemporaryDirectory() as temporary:
+                clock = [0.0]
+                contexts = iter([("loading", {}, entry_state, {})] * 7
+                                + [("real_home", {}, "unknown", {})])
+
+                def sleep(_seconds):
+                    clock[0] += 100
+
+                with (
+                    patch("builtins.print"),
+                    patch("daily_automation.find_game_window", return_value=123),
+                    patch("daily_automation.open_game", return_value=123),
+                    patch("daily_automation.mute_game_audio", return_value=True),
+                    patch("daily_automation.time.monotonic", side_effect=lambda: clock[0]),
+                    patch("daily_automation.time.sleep", side_effect=sleep),
+                    patch("daily_automation.safe_capture_client", return_value=image),
+                    patch("daily_automation.classify_daily_entry_context", side_effect=lambda _: next(contexts)),
+                ):
+                    ok, reason = enter_game_logged(timeout=240, log_root=Path(temporary))
+                self.assertEqual(ok, expected, reason)
+                self.assertEqual(clock[0], 700 if expected else 600)
+
     @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_gacha_entry_retries_despite_home_animation_and_remains_bounded(self) -> None:
         for after_first, after_second, expected_clicks, expected_reason in (
@@ -1411,7 +1480,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
 
     @patch("free_gacha.safe_capture_client")
     @patch("free_gacha.classify_state")
-    def test_loading_state_suspends_the_wait_limit(
+    def test_loading_state_extends_the_short_wait(
         self,
         classify_state: MagicMock,
         safe_capture_client: MagicMock,
