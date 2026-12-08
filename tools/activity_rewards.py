@@ -72,6 +72,8 @@ ACTIVITY_LIST_END_REGION = (0.168, 0.550, 0.105, 0.210)
 # the left card list so its event name cannot masquerade as the selected detail.
 ACTIVITY_DETAIL_IDENTITY_REGION = (0.285, 0.245, 0.565, 0.515)
 EXCHANGE_REMAINING_REGION = (0.525, 0.281, 0.135, 0.035)
+# Isolate the complete refresh-resource fraction, away from its currency icon.
+EXCHANGE_REFRESH_COUNT_REGION = (0.705, 0.265, 0.032, 0.050)
 # Current-client calibration: identify this activity from the single-exchange
 # button on the left.  The adjacent batch button dynamically uses the largest
 # available exchange count, so prefer it whenever the fixed top-right balance
@@ -162,6 +164,7 @@ CONTROL_GROUPS: dict[str, dict[str, Any]] = {
         "labels": ("兑换", "全部解锁"),
     },
     "token_confirm": {"region": TOKEN_CONFIRM_REGION, "labels": ("确认",)},
+    "token_refresh": {"labels": ("即刻刷新",)},
     "dice_auto": {"region": DICE_AUTO_REGION, "labels": ("自动进行",)},
     "dice_switch_on": {
         "region": DICE_SWITCH_REGION,
@@ -866,6 +869,66 @@ def _handle_token_exchange(
     )
 
 
+def _verify_inactive_exchange(hwnd, image, *, logger):
+    """Two matching empty-pool/no-refresh observations permit a no-input skip."""
+    def observe(frame):
+        remaining, pool_details = _exchange_remaining(frame)
+        matches, controls = recognize_activity_controls(frame)
+        page, _ = _is_activity_page(frame)
+        signature = None
+        evidence = {"pool": pool_details, "page": page, "controls": controls}
+        if (not page or classify_activity_from_matches(matches) != "token_exchange"
+                or remaining is None or remaining[0] != 0
+                or matches.get("token_confirm") or recognize_reward_overlay_labels(frame)[0]
+                or len(controls.get("anchors", {}).get("token_refresh", [])) != 1):
+            return signature, evidence
+        x, y, width, height = EXCHANGE_REFRESH_COUNT_REGION
+        crop = frame.crop((round(frame.width * x), round(frame.height * y),
+                           round(frame.width * (x + width)), round(frame.height * (y + height))))
+        try:
+            _, entries = read_controls(crop, {})
+        except ValueError as exc:
+            return None, {**evidence, "refresh_error": str(exc)}
+        # No resources means no refresh is possible. This never authorizes a
+        # refresh or infers its currency from the button's disabled colour.
+        refresh_absent = (len(entries) == 1 and entries[0]["score"] >= .95
+                          and re.fullmatch(r"0[/／]1", entries[0]["text"]) is not None)
+        texts, _ = _read_texts_at(frame, ACTIVITY_DETAIL_IDENTITY_REGION)
+        identity = tuple(sorted({_normalized_activity_identity(text) for text in texts
+                                 if sum(character.isalpha() for character in text) >= 4}))
+        if refresh_absent and identity:
+            signature = (remaining, identity)
+        return signature, {**evidence, "refresh": entries, "identity": identity}
+
+    first, before = observe(image)
+    stamp = time.time_ns()
+    source = logger.save_image(image, f"exchange-inactive-{stamp}-source.png")
+    if first is None:
+        logger.event(action="exchange_inactive_check", verified=False, before=before, screenshot=str(source))
+        return False, image
+    time.sleep(POLL_INTERVAL)
+    current = safe_capture_client(hwnd, logger=logger)
+    second, after = observe(current)
+    post = logger.save_image(current, f"exchange-inactive-{stamp}-second.png")
+    verified = first == second
+    logger.event(action="exchange_inactive_check", verified=verified, before=before, after=after,
+                 screenshots=[str(source), str(post)], input_sent=False)
+    return verified, current
+
+
+def _same_checked_activity_card(source, current, y):
+    """Only an unchanged card interior can reuse a viewport-local no-action check."""
+    if source.size != current.size:
+        return False
+    box = (round(current.width * .175), round(current.height * (y + .015)),
+           round(current.width * .260), round(current.height * (y + .090)))
+    before = np.asarray(source.convert("RGB").crop(box))
+    after = np.asarray(current.convert("RGB").crop(box))
+    # Cache reuse can affect completion, so "not enough change to prove a
+    # scroll" is insufficient. Any card change requires a fresh check.
+    return np.array_equal(before, after)
+
+
 def _handle_dice_auto(
     hwnd: int, image: Image.Image, *, logger: RunLogger, dry_run: bool
 ) -> tuple[bool, Image.Image, str]:
@@ -1384,7 +1447,8 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
     reentries = 0
     action_hits: dict[str, int] = {}
     deferred: list[str] = []
-    deferred_cards: list[tuple[float, Image.Image]] = []
+    deferred_cards: list[tuple[float, Image.Image, bool]] = []
+    inactive_exchanges = 0
     for cycle in range(1, MAX_SCAN_CYCLES + 1):
         is_page, page_details = _is_activity_page(image)
         logger.event(
@@ -1402,10 +1466,10 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
         visible_badges = _visible_activity_badges(all_badges)
         def deferred_here(badge):
             y = float(badge["center"][1])
-            for old_y, source in deferred_cards:
+            for old_y, source, _inactive in deferred_cards:
                 # Suppress only this viewport's unchanged card list. A scroll
                 # invalidates these positions; names can repeat across cards.
-                if abs(y - old_y) <= .005 and not _activity_list_visual_progress(source, image)[0]:
+                if abs(y - old_y) <= .005 and _same_checked_activity_card(source, image, y):
                     return True
             return False
         badges = [badge for badge in visible_badges if not deferred_here(badge)]
@@ -1434,14 +1498,26 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 kind, hwnd, image, logger=logger, dry_run=False
             )
             if not ok:
-                logger.failure(reason)
                 if kind == "token_exchange" and reason.startswith("deferred:"):
+                    verified, image = _verify_inactive_exchange(hwnd, image, logger=logger)
+                    if verified:
+                        inactive_exchanges += 1
+                        deferred_cards.append((float(badges[0]["center"][1]), image.copy(), True))
+                        logger.event(action="activity_skipped_inactive_exchange", cycle=cycle,
+                                     reason="two frames: empty pool and no refresh resource; no input")
+                        continue
+                    logger.failure(reason)
                     deferred.append(reason)
-                    deferred_cards.append((float(badges[0]["center"][1]), image.copy()))
+                    deferred_cards.append((float(badges[0]["center"][1]), image.copy(), False))
                     logger.event(action="activity_deferred", reason=reason, cycle=cycle)
                     continue
+                logger.failure(reason)
                 return False, reason
             completed += 1
+            # A reward may grant refresh resources. Earlier no-action evidence
+            # cannot exempt its badge after that settlement: check it again.
+            inactive_exchanges = 0
+            deferred_cards = [card for card in deferred_cards if not card[2]]
             continue
 
         at_end, end_details = _activity_list_at_end(image)
@@ -1463,6 +1539,17 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 logger.event(action="activity_deferred_scan_finished", returned_home=returned, reason=reason)
                 logger.failure(reason)
                 return False, reason
+            if inactive_exchanges:
+                returned, home_reason = return_to_home(
+                    hwnd, logger=logger, recognize_source=_is_activity_page, source_name="活动页面")
+                reason = (f"{'completed' if completed else 'skipped'}: scanned activity list; "
+                          f"{inactive_exchanges} empty exchanges have no refresh resource; "
+                          f"processed {completed} activities; {home_reason}")
+                logger.event(action="activity_inactive_scan_finished", returned_home=returned,
+                             inactive_exchanges=inactive_exchanges, processed=completed, reason=reason)
+                if not returned:
+                    logger.failure(reason)
+                return returned, reason
             finished, reason = _finish_at_home(
                 hwnd,
                 logger=logger,
