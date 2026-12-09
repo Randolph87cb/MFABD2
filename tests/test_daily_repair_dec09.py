@@ -136,7 +136,7 @@ class PendingAccountingTests(unittest.TestCase):
                     self.assertEqual(batch._pending_sources(record, DAY)[0], (100, 200, 300))
                 self.assertEqual(evidence.read_bytes(), original)
 
-    def run_resume(self, root, *, failure=None):
+    def run_resume(self, root, *, failure=None, growth=0, timer=100):
         image = Image.new("RGB", (2304, 1296))
         evidence = root / "evidence.png"
         image.save(evidence)
@@ -151,11 +151,13 @@ class PendingAccountingTests(unittest.TestCase):
                       home_balances=[100, 200, 300], reserved_at=reserved.isoformat())
         original = json.dumps(record)
         path.write_text(original, encoding="utf-8")
-        changed = {item: {"status": "ready", "seconds": 4000 if failure == "timer" else 100}
+        changed = {item: {"status": "ready", "seconds": 4000 if failure == "timer" else timer}
                    for item in settlement.ITEMS}
         changed["regular_customers"] = {"status": "absent"}
-        resources = ("299" if failure == "resources" else "300", "0/180", "0/60")
+        resources = ("299" if failure == "resources" else str(300 + growth), "0/180", "0/60")
         top = (image, {"resources": resources}, changed, str(evidence))
+        next_top = (image, top[1], {item: {**row, "seconds": timer - 1} if "seconds" in row else row
+                                  for item, row in changed.items()}, str(evidence)) if failure == "backward-timer" else top
         rows = {key: {"action": "完成"} for key in ("costume", "gear", "content")}
         rows.update(counts=[0, 0, 0, 1] if failure == "content" else [0, 0, 0, 0],
                     tasks={"ready": True})
@@ -167,17 +169,27 @@ class PendingAccountingTests(unittest.TestCase):
                 [DAY, DAY, "2026-12-10"] if failure == "rollover" else None), return_value=DAY))
             proof = stack.enter_context(patch.object(batch, "_pending_sources", return_value=((100, 200, 300), reserved),
                 side_effect=RuntimeError("original reward missing; never replay") if failure == "proof" else None))
+            stack.enter_context(patch.object(batch, "_original_fee_post", return_value=[str(evidence)] * 2,
+                side_effect=RuntimeError("original post-fee evidence missing") if failure == "fee-proof" else None))
             window = stack.enter_context(patch.object(batch, "find_game_window", return_value=1))
             opening = stack.enter_context(patch.object(batch, "_open"))
             for name in ("_top", "_bottom"):
                 stack.enter_context(patch.object(batch, name))
-            stack.enter_context(patch.object(batch, "_sample", side_effect=[top, top, bottom, bottom]))
+            stack.enter_context(patch.object(batch, "_sample", side_effect=[top, next_top, bottom, bottom]))
             stack.enter_context(patch.object(batch, "return_from_settlement", return_value=(failure != "home", "home missing")))
-            stack.enter_context(patch.object(batch, "_home", return_value=(image, (100, 250, 300), str(evidence))))
+            home = (image, (100, 250, 300 + growth), str(evidence))
+            home_sequence = None
+            if failure == "baseline":
+                home_sequence = [home, (image, (100, 251, 300 + growth), str(evidence))]
+            elif failure == "end-resources":
+                changed_home = (image, (100, 250, 301 + growth), str(evidence))
+                home_sequence = [home, home, changed_home, changed_home]
+            stack.enter_context(patch.object(batch, "_home", return_value=home,
+                side_effect=home_sequence))
             click = stack.enter_context(patch.object(batch, "_click"))
             result = batch.run_settlement_batch(dry_run=False, log_root=root / "resume")
             click.assert_not_called()
-            if failure in ("proof", "old-day"):
+            if failure in ("proof", "fee-proof", "old-day"):
                 window.assert_not_called()
                 opening.assert_not_called()
             if failure == "old-day":

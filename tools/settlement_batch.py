@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -276,28 +277,82 @@ def _pending_sources(record, day):
     return balances, reserved
 
 
+def _original_fee_post(record):
+    """Re-read two original post-input captures, before later reward stages.
+
+    Older pending receipts did not checkpoint these paths. Resolve them from
+    their own transaction's events, taking only the last use of each filename
+    because early loggers overwrote repeated wait labels.
+    """
+    root = Path(record["reward"]).resolve().parent
+    candidates = {}
+    dispatches = 0
+    dismissed = False
+    for line in (root / "events.jsonl").read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event.get("action") == "click":
+            if event.get("key") == "daily_batch_once":
+                dispatches += 1
+                dismissed = False
+                candidates.clear()
+            elif event.get("key") == "batch_dismiss_reward" and dispatches == 1:
+                dismissed = True
+        if not event.get("screenshot"):
+            continue
+        path = Path(event["screenshot"]).resolve()
+        # Invalidate earlier meanings even when the last use was not a valid
+        # daily page. Never read a capture outside this transaction directory.
+        candidates.pop(path, None)
+        details = event.get("details", {})
+        if (dismissed and event.get("action") == "wait_recognition"
+                and details.get("state") == "daily" and path.parent == root):
+            candidates[path] = details.get("resources")
+    if dispatches != 1:
+        raise RuntimeError("batch original dispatch evidence invalid; never replay")
+    expected = (record["home_balances"][2], 0, 0)
+    verified = []
+    for path, logged in candidates.items():
+        if not path.is_file():
+            continue
+        with Image.open(path) as image:
+            state, details = recognize_settlement_page(image)
+        if state == "daily":
+            if resource_values(details) != expected or details["resources"] != tuple(logged or ()):
+                raise RuntimeError("batch original post-fee resources changed/conflicting; never replay")
+            verified.append(str(path))
+    if len(verified) < 2:
+        raise RuntimeError("batch original post-fee evidence missing/conflicting; never replay")
+    return verified[:2]
+
+
 def _account_batch(hwnd, logger, record, path, day, *, reserved=None):
     """Only inspect postconditions and navigate; never dispatch a claim here."""
-    balances = record["home_balances"]
+    balances = record.get("accounting_balances", record["home_balances"])
     _top(hwnd, logger, label="batch-post-top")
     post_business = []
+    previous = None
     for index in (1, 2):
         sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True)
         if resource_values(sample[1]) != (balances[2], 0, 0):
             raise RuntimeError("batch post resources changed; pending, never replay")
         for item, changed in sample[2].items():
             prior = record["business"][item]
-            # A delayed audit can see newly accumulated income. It must still
-            # prove the original timer reset within time elapsed since input.
+            # Settlement can retain a residual accumulation time. Re-reading
+            # two lower timers proves a reset without assuming it reset to zero.
             if changed["status"] == "ready" and reserved is None:
                 raise RuntimeError("business reward still ready; pending, never replay")
             if item == "regular_customers" and changed["status"] != "absent":
                 raise RuntimeError("customer settlement not completed/absent; pending, never replay")
             if prior["status"] == "ready" and "seconds" in prior:
                 seconds = changed.get("seconds", prior["seconds"])
-                if seconds >= prior["seconds"] or (reserved is not None and
-                        seconds > (datetime.now(GAME_ZONE) - reserved).total_seconds() + 60):
+                if seconds >= prior["seconds"]:
                     raise RuntimeError("business accumulation did not reset; pending, never replay")
+            if previous is not None:
+                earlier = previous[item]
+                if (not same_business_source(earlier, changed) or ("seconds" in changed and
+                        not 0 <= changed["seconds"] - earlier["seconds"] <= 60)):
+                    raise RuntimeError("business accounting frames changed; pending, never replay")
+        previous = sample[2]
         post_business.append(sample[3])
     _bottom(hwnd, logger, label="batch-post-list")
     post = []
@@ -314,7 +369,8 @@ def _account_batch(hwnd, logger, record, path, day, *, reserved=None):
     if not ok:
         raise RuntimeError(reason)
     home = [_home(hwnd, logger, f"batch-home-after-{i}") for i in (1, 2)]
-    if home[0][1] != home[1][1] or any(after < prior for after, prior in zip(home[-1][1], balances)):
+    if (home[0][1] != home[1][1] or home[-1][1][2] != balances[2]
+            or any(after < prior for after, prior in zip(home[-1][1], balances))):
         raise RuntimeError("home balances decreased/changed; pending, never replay")
     if game_day_key() != day:
         raise RuntimeError("game day changed; keep pending")
@@ -343,16 +399,25 @@ def run_settlement_batch(*, dry_run, log_root):
         receipt = batch_receipt(day)
         if receipt and receipt["status"] == "action_pending":
             _, reserved = _pending_sources(receipt, day)
+            fee_post = _original_fee_post(receipt)
             if dry_run:
                 return _done(logger, "dry-run pending batch evidence verified; no navigation or journal change")
             hwnd = find_game_window()
             if not hwnd:
                 raise RuntimeError("game window not found")
+            homes = [_home(hwnd, logger, f"batch-accounting-home-before-{i}") for i in (1, 2)]
+            balances = homes[-1][1]
+            if homes[0][1] != balances or any(after < prior for after, prior in zip(balances, receipt["home_balances"])):
+                raise RuntimeError("batch accounting home decreased/changed; keep pending")
             if game_day_key() != day:
                 raise RuntimeError("game day changed; keep pending")
+            logger.event(action="batch_accounting_baseline", original_balances=receipt["home_balances"],
+                         balances=balances, home=[sample[2] for sample in homes], fee_post=fee_post)
             _open(hwnd, logger)
             logger.event(action="batch_accounting_resume", reserved_at=receipt["reserved_at"], claim_input=False)
-            return _account_batch(hwnd, logger, receipt, STATE_ROOT / day / "batch.json", day, reserved=reserved)
+            accounting = {**receipt, "reconciliation": "same_day_readonly", "fee_post": fee_post,
+                          "accounting_home_before": [sample[2] for sample in homes], "accounting_balances": balances}
+            return _account_batch(hwnd, logger, accounting, STATE_ROOT / day / "batch.json", day, reserved=reserved)
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")

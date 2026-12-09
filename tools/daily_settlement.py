@@ -299,6 +299,12 @@ def _load_record(path, day, item):
                     or len(record.get("home", [])) != 2 or len(record.get("post_business", [])) != 2
                     or not all(Path(p).is_file() for p in [*record["home"], *record["post_business"]])):
                 raise ValueError("completed batch accounting/home evidence missing")
+            if record.get("reconciliation") == "same_day_readonly":
+                fee_post = record.get("fee_post", [])
+                baseline = record.get("accounting_home_before", [])
+                if (len(fee_post) != 2 or len(baseline) != 2 or len(record.get("accounting_balances", [])) != 3
+                        or not all(Path(p).is_file() for p in [*fee_post, *baseline])):
+                    raise ValueError("completed batch reconciliation evidence missing")
     return record
 
 
