@@ -14,6 +14,11 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class HuntTests(unittest.TestCase):
+    def setUp(self):
+        # The shared batch guard must never read the user's real pending inputs.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("daily_settlement.STATE_ROOT", root / "settlement"))
+
     def test_native_free_costs_and_adjacent_settings(self):
         for name, item, count, cost in (("zero", "hunting_ground", 0, None),
                                        ("one", "hunting_ground", 1, 6),

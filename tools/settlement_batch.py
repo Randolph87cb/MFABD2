@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 from chapter_collection import _one, _crop_text, _entries, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _load_record, _open, _page, _wait,
                               recognize_settlement_page, recognize_business_reward, return_from_settlement,
-                              same_business_source, free_hand_errors)
+                              same_business_source, free_hand_errors, business_at_top, TITLES)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
@@ -158,10 +158,31 @@ def same_claim_source(first, second):
     return True
 
 
-def _bottom(hwnd, logger):
+def _settled_list(hwnd, logger, label):
+    """Page identity can appear mid-swipe; require two matching list layouts."""
+    previous = None
+    pattern = "|".join([*TITLES.values(), "狩猎场", "圣石洞穴", "任务奖励", "玩法奖励",
+                        "免费抽抽乐[一－—-](?:服装|装备)", "助手工作情况"])
+
+    def recognize(image):
+        nonlocal previous
+        state, details = recognize_settlement_page(image)
+        anchors = {text: y for x, y, text, score in details.get("texts", [])
+                   if 350 <= x <= 720 and 145 <= y <= 1160 and score >= .90
+                   and re.fullmatch(pattern, text)}
+        stable = (state == "daily" and len(anchors) >= 2 and previous is not None
+                  and anchors.keys() == previous.keys()
+                  and all(abs(y - previous[text]) <= 3 for text, y in anchors.items()))
+        previous = anchors if state == "daily" and len(anchors) >= 2 else None
+        return stable, {**details, "state": state, "list_anchors": anchors, "list_stable": stable}
+
+    return _wait(hwnd, logger, label, recognize)
+
+
+def _bottom(hwnd, logger, label="batch-list"):
     # Both pre- and post-settlement lists reorder completed rows. The bottom
     # marker plus complete row identities, rather than offsets, grant action.
-    image, _ = _wait(hwnd, logger, "batch-list", _page("daily"))
+    image, _ = _settled_list(hwnd, logger, label)
     for attempt in range(3):
         state, details = recognize_settlement_page(image)
         if state != "daily":
@@ -170,13 +191,13 @@ def _bottom(hwnd, logger):
             read_claims(image, details)
             return
         except (ValueError, KeyError) as exc:
-            path = logger.save_image(image, f"batch-list-probe-{attempt}.png")
+            path = logger.save_image(image, f"{label}-probe-{attempt}.png")
             logger.event(action="batch_list_probe", attempt=attempt, state=state, reason=str(exc), screenshot=str(path))
             if attempt == 2:
                 raise RuntimeError("batch list bottom unverified: " + str(exc)) from exc
         swipe_ratio_logged(hwnd, image, (1010 / 2304, 1000 / 1296), (1010 / 2304, 410 / 1296),
-                           key=f"batch_list_bottom_{attempt}", logger=logger, foreground=True, duration=.6)
-        image, _ = _wait(hwnd, logger, f"batch-scroll-{attempt}", _page("daily"))
+                           key=f"{label}_bottom_{attempt}", logger=logger, foreground=True, duration=.6)
+        image, _ = _settled_list(hwnd, logger, f"{label}-scroll-{attempt}")
 
 
 def _hand_ready(image, y):
@@ -186,19 +207,21 @@ def _hand_ready(image, y):
     return errors[0] < errors[1]
 
 
-def _top(hwnd, logger):
-    image, details = _wait(hwnd, logger, "batch-top-source", _page("daily"))
+def _top(hwnd, logger, label="batch-top"):
+    image, details = _settled_list(hwnd, logger, label + "-source")
     for attempt in range(3):
         try:
             for item in ITEMS:
                 read_business_item(image, item, details)
             return
-        except ValueError:
-            if attempt == 2:
-                raise RuntimeError("batch top unverified")
+        except ValueError as exc:
+            path = logger.save_image(image, f"{label}-probe-{attempt}.png")
+            logger.event(action="batch_top_probe", attempt=attempt, reason=str(exc), screenshot=str(path))
+            if attempt == 2 or business_at_top(image, details["texts"]):
+                raise RuntimeError("batch top unverified: " + str(exc)) from exc
         swipe_ratio_logged(hwnd, image, (1000 / 2304, 340 / 1296), (1000 / 2304, 1050 / 1296),
-                           key=f"batch_top_{attempt}", logger=logger, foreground=True, duration=.6)
-        image, details = _wait(hwnd, logger, "batch-top-scroll", _page("daily"))
+                           key=f"{label}_{attempt}", logger=logger, foreground=True, duration=.6)
+        image, details = _settled_list(hwnd, logger, f"{label}-scroll-{attempt}")
 
 
 def _no_hunts(details):
@@ -218,11 +241,95 @@ def _done(logger, reason):
     return True, reason
 
 
+def _pending_sources(record, day):
+    """Re-read original transaction evidence before permitting accounting navigation."""
+    if record.get("mode") != "zero_price_claims" or record.get("fee") != 0:
+        raise RuntimeError("batch input unresolved; original zero-price scope missing; never replay")
+    reserved = datetime.fromisoformat(record["reserved_at"])
+    if reserved.tzinfo is None or game_day_key(reserved) != day or reserved > datetime.now(GAME_ZONE):
+        raise RuntimeError("batch reservation day/time invalid; never replay")
+    with Image.open(record["home_before"]) as image:
+        found, details = recognize_season_home(image)
+    balances = tuple(record["home_balances"])
+    if not found or tuple(details["balances"]) != balances:
+        raise RuntimeError("batch original home balances unverified; never replay")
+    with Image.open(record["before"]) as image:
+        state, details = recognize_settlement_page(image)
+        if state != "daily" or resource_values(details) != (balances[2], 0, 0):
+            raise RuntimeError("batch original resources unverified; never replay")
+        verify_footer(image, details, {})
+        if not same_claim_source(read_claims(image, details), record["rows"]):
+            raise RuntimeError("batch original claim source conflict; never replay")
+    with Image.open(record["business_before"]) as image:
+        state, details = recognize_settlement_page(image)
+        if state != "daily":
+            raise RuntimeError("batch original business page unverified; never replay")
+        _no_hunts(details)
+        for item in ITEMS:
+            actual, prior = read_business_item(image, item, details), record["business"][item]
+            if not same_business_source(actual, prior) or actual.get("seconds") != prior.get("seconds"):
+                raise RuntimeError("batch original business source conflict; never replay")
+    with Image.open(record["reward"]) as image:
+        found, details = recognize_business_reward(image)
+    if not found or details["kinds"] != record["reward_kinds"]:
+        raise RuntimeError("batch original reward unverified; never replay")
+    return balances, reserved
+
+
+def _account_batch(hwnd, logger, record, path, day, *, reserved=None):
+    """Only inspect postconditions and navigate; never dispatch a claim here."""
+    balances = record["home_balances"]
+    _top(hwnd, logger, label="batch-post-top")
+    post_business = []
+    for index in (1, 2):
+        sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True)
+        if resource_values(sample[1]) != (balances[2], 0, 0):
+            raise RuntimeError("batch post resources changed; pending, never replay")
+        for item, changed in sample[2].items():
+            prior = record["business"][item]
+            # A delayed audit can see newly accumulated income. It must still
+            # prove the original timer reset within time elapsed since input.
+            if changed["status"] == "ready" and reserved is None:
+                raise RuntimeError("business reward still ready; pending, never replay")
+            if item == "regular_customers" and changed["status"] != "absent":
+                raise RuntimeError("customer settlement not completed/absent; pending, never replay")
+            if prior["status"] == "ready" and "seconds" in prior:
+                seconds = changed.get("seconds", prior["seconds"])
+                if seconds >= prior["seconds"] or (reserved is not None and
+                        seconds > (datetime.now(GAME_ZONE) - reserved).total_seconds() + 60):
+                    raise RuntimeError("business accumulation did not reset; pending, never replay")
+        post_business.append(sample[3])
+    _bottom(hwnd, logger, label="batch-post-list")
+    post = []
+    for index in (1, 2):
+        sample = _sample(hwnd, logger, f"batch-post-{index}")
+        rows = sample[2]
+        if (resource_values(sample[1]) != (balances[2], 0, 0) or rows["counts"] != [0, 0, 0, 0]
+                or any(rows[k]["action"] != "完成" for k in ("costume", "gear", "content"))):
+            raise RuntimeError("batch result incomplete; pending, never replay")
+        # New task rewards can unlock after settlement. The independent task
+        # stage always rechecks; its current hand state is not batch coverage.
+        post.append(sample[3])
+    ok, reason = return_from_settlement(hwnd, sample[0], logger=logger)
+    if not ok:
+        raise RuntimeError(reason)
+    home = [_home(hwnd, logger, f"batch-home-after-{i}") for i in (1, 2)]
+    if home[0][1] != home[1][1] or any(after < prior for after, prior in zip(home[-1][1], balances)):
+        raise RuntimeError("home balances decreased/changed; pending, never replay")
+    if game_day_key() != day:
+        raise RuntimeError("game day changed; keep pending")
+    record.update(status="completed", fee_verified=True, post=post, post_business=post_business, home=[x[2] for x in home],
+                  home_after=home[-1][1], coverage=[*ITEMS, "free_gacha", "plaza_prayer", "earned_content"],
+                  verified_at=datetime.now(GAME_ZONE).isoformat())
+    _write_record(path, record)
+    return _done(logger, "zero-price batch claims verified; tasks remain eligible for later recheck")
+
+
 def run_settlement_batch(*, dry_run, log_root):
     """One zero-price claim transaction after free hunts; never a combat batch.
 
-    A receipt gates every component. Any unresolved intent blocks before all
-    navigation, including on the next game day. The task page still rechecks.
+    A receipt gates every component. Only a same-day intent with re-read source
+    and reward evidence can resume accounting; it never dispatches again.
     """
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="settlement_batch", dry_run=dry_run, potion_limit=POTION_DAILY_LIMIT,
@@ -230,9 +337,22 @@ def run_settlement_batch(*, dry_run, log_root):
     try:
         day = game_day_key()
         for path in STATE_ROOT.glob("*/*.json"):
-            if json.loads(path.read_text(encoding="utf-8")).get("status") != "completed":
+            if (json.loads(path.read_text(encoding="utf-8")).get("status") != "completed"
+                    and path != STATE_ROOT / day / "batch.json"):
                 raise RuntimeError("settlement input unresolved; read-only accounting required, never replay")
         receipt = batch_receipt(day)
+        if receipt and receipt["status"] == "action_pending":
+            _, reserved = _pending_sources(receipt, day)
+            if dry_run:
+                return _done(logger, "dry-run pending batch evidence verified; no navigation or journal change")
+            hwnd = find_game_window()
+            if not hwnd:
+                raise RuntimeError("game window not found")
+            if game_day_key() != day:
+                raise RuntimeError("game day changed; keep pending")
+            _open(hwnd, logger)
+            logger.event(action="batch_accounting_resume", reserved_at=receipt["reserved_at"], claim_input=False)
+            return _account_batch(hwnd, logger, receipt, STATE_ROOT / day / "batch.json", day, reserved=reserved)
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
@@ -304,40 +424,7 @@ def run_settlement_batch(*, dry_run, log_root):
         _write_record(path, record)
         _click(hwnd, image, (900, 1120), "batch_dismiss_reward", logger)
         _wait(hwnd, logger, "batch-after", _page("daily"))
-        _top(hwnd, logger)
-        post_business = []
-        for index in (1, 2):
-            sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True)
-            for item, changed in sample[2].items():
-                prior = top[-1][2][item]
-                if changed["status"] == "ready":
-                    raise RuntimeError("business reward still ready; pending, never replay")
-                if item == "regular_customers" and changed["status"] != "absent":
-                    raise RuntimeError("customer settlement not completed/absent; pending, never replay")
-                if prior["status"] == "ready" and "seconds" in prior and changed.get("seconds", prior["seconds"]) >= prior["seconds"]:
-                    raise RuntimeError("business accumulation did not reset; pending, never replay")
-            post_business.append(sample[3])
-        _bottom(hwnd, logger)
-        post = []
-        for index in (1, 2):
-            sample = _sample(hwnd, logger, f"batch-post-{index}")
-            rows = sample[2]
-            if rows["counts"] != [0, 0, 0, 0] or any(rows[k]["action"] != "完成" for k in ("costume", "gear", "content")) or rows["tasks"]["ready"]:
-                raise RuntimeError("batch result incomplete; pending, never replay")
-            post.append(sample[3])
-        ok, reason = return_from_settlement(hwnd, sample[0], logger=logger)
-        if not ok:
-            raise RuntimeError(reason)
-        home = [_home(hwnd, logger, f"batch-home-after-{i}") for i in (1, 2)]
-        if home[0][1] != home[1][1] or any(after < prior for after, prior in zip(home[-1][1], balances)):
-            raise RuntimeError("home balances decreased/changed; pending, never replay")
-        if game_day_key() != day:
-            raise RuntimeError("game day changed; keep pending")
-        record.update(status="completed", fee_verified=True, post=post, post_business=post_business, home=[x[2] for x in home],
-                      home_after=home[-1][1], coverage=[*ITEMS, "free_gacha", "plaza_prayer", "earned_content"],
-                      verified_at=datetime.now(GAME_ZONE).isoformat())
-        _write_record(path, record)
-        return _done(logger, "zero-price batch claims verified; tasks remain eligible for later recheck")
+        return _account_batch(hwnd, logger, record, path, day)
     except Exception as exc:
         logger.failure(str(exc))
         return False, str(exc)

@@ -24,6 +24,21 @@ TITLES = {"restaurant_income": r"Lv\.30餐馆营业额现状",
 NUMBER = r"0|[1-9]\d{0,2}(?:,\d{3})*"
 
 
+def _field(image, entries, pattern, box, *, crop_box=None):
+    """Re-read a complete isolated field when full-frame OCR merges or drops it."""
+    value = _one(entries, pattern, box)
+    if value is not None:
+        return value
+    from PIL import ImageOps
+    crop = ImageOps.autocontrast(image.crop(crop_box or box).convert("L")).convert("RGB")
+    for scale in (3, 2):
+        enlarged = crop.resize((crop.width * scale, crop.height * scale))
+        value = _one(_entries(enlarged), pattern, (0, 0, enlarged.width, enlarged.height))
+        if value is not None:
+            return value
+    return None
+
+
 def _bright(image, box):
     pixels = np.asarray(image.convert("RGB").crop(box))
     return float(np.mean(np.min(pixels, axis=2) > 210))
@@ -44,10 +59,13 @@ def recognize_settlement_page(image):
         if any(re.search(r"购买|充值|不足|取消|确认|REWARD|点击画面|(?<!未)拥有|指南|自动派遣|正在进行每日结算", text)
                for _, _, text, score in entries if score >= .55):
             return "unknown", {**details, "error": "overlay or unsafe dialog"}
-        values = [_one(entries, pattern, box) for pattern, box in (
-            (NUMBER, (1480, 35, 1620, 90)),
-            (r"\d{1,3}/180", (1680, 35, 1810, 90)),
-            (r"\d{1,2}/60", (1860, 35, 1965, 90)))]
+        # OCR-centre gates are narrower than the printed fields. Re-read each
+        # entire pill so a larger balance can never lose a leading digit. Any
+        # recognized currency glyph still fails the unique numeric-field rule.
+        values = [_field(image, entries, pattern, box, crop_box=crop) for pattern, box, crop in (
+            (NUMBER, (1480, 35, 1620, 90), (1480, 35, 1680, 90)),
+            (r"\d{1,3}/180", (1680, 35, 1810, 90), (1680, 35, 1840, 90)),
+            (r"\d{1,2}/60", (1860, 35, 1965, 90), (1840, 35, 1980, 90)))]
         if not all(values) or not _one(entries, "持有物资", (1990, 30, 2140, 90)):
             return "unknown", {**details, "error": "resource counters unverified"}
         resources = tuple(value.group() for value in values)
@@ -84,16 +102,21 @@ def free_hand_errors(image, y):
     return errors
 
 
-def read_business_item(image, item, details):
-    """Only complete rows at the demonstrated top of the list grant input."""
-    entries = details["texts"]
+def business_at_top(image, entries):
+    """List position is independent of a grey reward action's OCR confidence."""
     from PIL import ImageOps
     def heading(text, y):
         if _one(entries, text, (350, y - 30, 510, y + 30)):
             return True
         crop = ImageOps.autocontrast(image.crop((353, y - 22, 355 + 31 * len(text), y + 22)).convert("L")).convert("RGB")
         return bool(_crop_text(crop, (0, 0, crop.width, crop.height), text))
-    if not (heading("狩猎场", 160) and heading("圣石洞穴", 592)):
+    return heading("狩猎场", 160) and heading("圣石洞穴", 592)
+
+
+def read_business_item(image, item, details):
+    """Only complete rows at the demonstrated top of the list grant input."""
+    entries = details["texts"]
+    if not business_at_top(image, entries):
         raise ValueError("business list is not at verified top")
     target = _title(entries, item)
     if target is None:
@@ -109,7 +132,7 @@ def read_business_item(image, item, details):
             raise ValueError("completed customer context missing")
         return {"status": "absent", "title_y": round(y)}
     action = "回收" if item == "fishing_basket" else "结算"
-    if not _one(entries, action, (2070, y + 25, 2165, y + 65)):
+    if not _field(image, entries, action, (2070, round(y) + 25, 2165, round(y) + 65)):
         raise ValueError("single-item action missing")
     # This strip is inside the free hand-icon button, above its action label.
     # A numeric cost/icon added to a future button invalidates the observed art.
@@ -147,7 +170,7 @@ def _click(hwnd, image, point, key, logger):
 
 
 def _wait(hwnd, logger, label, recognize):
-    # Preserve the existing unlimited network-loading wait semantics.
+    # The shared poller caps ordinary loading at ten minutes.
     from free_gacha import classify_state
     def destination(image):
         ok, details = recognize(image)

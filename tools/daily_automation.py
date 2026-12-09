@@ -1404,10 +1404,8 @@ def _phase_log_root(run_root: Path, phase_id: str) -> Path:
 
 def _run_free_gacha_phase(master: MasterLogger, log_root: Path) -> str:
     from daily_settlement import batch_covers
-    if batch_covers("free_gacha"):
-        return _require_phase(master, "settlement_free_gacha",
-                              lambda *, log_root: run_settlement_batch(dry_run=False, log_root=log_root),
-                              log_root=log_root / "settlement-shared-receipt")
+    # The transaction owner may finish a proven same-day accounting gap.
+    # Component routes retain the unresolved-batch guard and never replay it.
     reason = _require_phase(master, "settlement_claim_batch",
                             lambda *, log_root: run_settlement_batch(dry_run=False, log_root=log_root),
                             log_root=log_root / "settlement-claims")
