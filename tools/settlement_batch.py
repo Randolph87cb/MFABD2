@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 from chapter_collection import _one, _crop_text, _entries, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _load_record, _open, _page, _wait,
                               recognize_settlement_page, recognize_business_reward, return_from_settlement,
-                              same_business_source, free_hand_errors, business_at_top, TITLES)
+                              same_business_source, free_hand_errors, business_at_top, TITLES, _field)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
@@ -21,6 +21,51 @@ from season_activity import recognize_season_home
 
 POTION_DAILY_LIMIT = 300  # User authorization, 2026-12-04; never buy resources.
 CONTENT = ("天赋技能[一－—-]派遣", "恶魔城", "末日之书", "广场[一－—-]女神像祈祷")
+CLAIM_TITLES = {"costume": "免费抽抽乐[一－—-]服装", "gear": "免费抽抽乐[一－—-]装备",
+                "content": "玩法奖励", "tasks": "任务奖励"}
+
+
+def _claim_headings(image, entries):
+    """Locate complete titles in the title column, independently of rewards.
+
+    Completed rows are grey and can reorder. Titles use .90 with their ROI
+    and adjacent action, while numeric fields retain .95. Re-read the whole
+    column when OCR merges/drops a title; do not reconstruct it from tokens
+    (the separator itself can be misread as a digit).
+    """
+    def locate(rows, pattern):
+        return [(x, y, score) for x, y, text, score in rows
+                if 350 <= x <= 720 and 145 <= y <= 1020 and score >= .80
+                and re.fullmatch(pattern, text)]
+
+    result = {}
+    missing = set()
+    for key, pattern in CLAIM_TITLES.items():
+        rows = locate(entries, pattern)
+        if len(rows) > 1:
+            raise ValueError("ambiguous claim row: " + key)
+        if rows and rows[0][2] >= .90:
+            result[key] = rows[0][:2]
+        else:
+            missing.add(key)
+    if missing:
+        left, top, right, bottom = (350, 145, 710, 1100)
+        crop = ImageOps.autocontrast(image.crop((left, top, right, bottom)).convert("L")).convert("RGB")
+        for scale in (2, 3):
+            local = [(x / scale + left, y / scale + top, text, score)
+                     for x, y, text, score in _entries(crop.resize((crop.width * scale, crop.height * scale)))]
+            for key in tuple(missing):
+                rows = locate(local, CLAIM_TITLES[key])
+                if len(rows) > 1:
+                    raise ValueError("ambiguous claim row: " + key)
+                if rows and rows[0][2] >= .90:
+                    result[key] = rows[0][:2]
+                    missing.remove(key)
+            if not missing:
+                break
+    if missing:
+        raise ValueError("complete claim row missing: " + ", ".join(sorted(missing)))
+    return result
 
 
 def _content_count(image, entries, box, label):
@@ -80,27 +125,8 @@ def read_claims(image, details):
     """Require both free gacha rows, all four content counters and locked helper."""
     entries = details["texts"]
     result = {}
-    for key, pattern in (("costume", "免费抽抽乐[一－—-]服装"), ("gear", "免费抽抽乐[一－—-]装备"),
-                         ("content", "玩法奖励"), ("tasks", "任务奖励")):
-        rows = []
-        for x, y, text, score in entries:
-            if not (350 <= x <= 720 and 145 <= y <= 1020 and score >= .80 and re.fullmatch(pattern, text)):
-                continue
-            if score < .95:
-                crop = ImageOps.autocontrast(image.crop((350, y - 24, 710, y + 24)).convert("L")).convert("RGB")
-                if not _crop_text(crop, (0, 0, crop.width, crop.height), pattern):
-                    local = _entries(crop.resize((crop.width * 3, crop.height * 3)))
-                    expected = {"gear": ["免费抽抽乐", "装备"], "costume": ["免费抽抽乐", "服装"]}.get(key)
-                    ordered = sorted(local, key=lambda row: row[0])
-                    if (expected is None or [row[2] for row in ordered] != expected
-                            or any(row[3] < .95 for row in ordered)
-                            or abs(ordered[0][1] - ordered[1][1]) > 6):
-                        continue
-            rows.append((x, y))
-        if len(rows) != 1:
-            raise ValueError("complete claim row missing: " + key)
-        y = rows[0][1]
-        action = _one(entries, "完成|抽抽乐|结算|领取", (2070, y + 25, 2165, y + 65))
+    for key, (_, y) in _claim_headings(image, entries).items():
+        action = _field(image, entries, "完成|抽抽乐|结算|领取", (2070, round(y) + 25, 2165, round(y) + 65))
         if action is None:
             raise ValueError("claim action missing: " + key)
         result[key] = {"y": round(y), "action": action.group()}
@@ -141,7 +167,11 @@ def _sample(hwnd, logger, label, *, top=False):
     path = str(logger.save_image(image, label + ".png").resolve())
     if state != "daily":
         raise RuntimeError("settlement page unverified: " + str(details.get("error")))
-    rows = {item: read_business_item(image, item, details) for item in ITEMS} if top else read_claims(image, details)
+    try:
+        rows = {item: read_business_item(image, item, details) for item in ITEMS} if top else read_claims(image, details)
+    except (ValueError, RuntimeError, KeyError) as exc:
+        logger.event(action="batch_sample_rejected", label=label, reason=str(exc), screenshot=path)
+        raise
     logger.event(action="batch_sample", label=label, rows=rows, resources=details["resources"], screenshot=path)
     return image, details, rows, path
 
@@ -168,7 +198,7 @@ def _settled_list(hwnd, logger, label):
     def recognize(image):
         nonlocal previous
         state, details = recognize_settlement_page(image)
-        anchors = {text: y for x, y, text, score in details.get("texts", [])
+        anchors = {re.sub("[一－—-]", "-", text): y for x, y, text, score in details.get("texts", [])
                    if 350 <= x <= 720 and 145 <= y <= 1160 and score >= .90
                    and re.fullmatch(pattern, text)}
         stable = (state == "daily" and len(anchors) >= 2 and previous is not None
