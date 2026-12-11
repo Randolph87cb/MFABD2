@@ -54,17 +54,18 @@ def recognize_decor_balance(image: Image.Image) -> tuple[dict[str, int] | None, 
                     match = (re.search if contains else re.fullmatch)(pattern, text)
             if match is not None or not crop_fallback:
                 return match
-            # Isolate the numeric field before OCR instead of parsing a numeric
-            # prefix from a box that also includes a distant NPC speech bubble.
+            # Isolate this field when whole-frame OCR merges a distant speech
+            # bubble. Titles keep their keyword/confidence rule; numbers still
+            # require the complete field at .95, never a prefix from speech.
             result = _ocr_engine()(np.asarray(image.convert("RGB").crop(region)))
             texts = result.txts if result.txts is not None else ()
             scores = result.scores if result.scores is not None else ()
             details.setdefault("region_reads", {})[str(region)] = list(zip(map(str, texts), map(float, scores)))
-            if len(texts) == len(scores) == 1 and float(scores[0]) >= .95:
-                return re.fullmatch(pattern, "".join(str(texts[0]).split()))
+            if len(texts) == len(scores) == 1 and float(scores[0]) >= min_confidence:
+                return (re.search if contains else re.fullmatch)(pattern, "".join(str(texts[0]).split()))
             return None
 
-        title = one("格鲁菲餐厅", (150, 35, 345, 95), contains=True, min_confidence=.90)
+        title = one("格鲁菲餐厅", (150, 35, 345, 95), contains=True, crop_fallback=True, min_confidence=.90)
         employees = one("员工", (150, 1210, 260, 1270))
         customers = one("客人", (285, 1210, 400, 1270))
         settlement = one("结算", (1880, 1150, 2150, 1230))

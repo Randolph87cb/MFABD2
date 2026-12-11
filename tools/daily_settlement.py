@@ -197,9 +197,11 @@ def _open(hwnd, logger, dry_run=False):
             raise RuntimeError("home daily-settlement entry not verified")
         if dry_run:
             return image, {}
+        # Navigation may be dropped; the helper permits one retry only after
+        # freshly confirming the actionable home, never on an unknown page.
         ok, image, details = navigate_from_home(
             hwnd, image, (197 / 2304, 309 / 1296), key="daily_settlement_entry",
-            recognize=_page("daily"), label="settlement-entry", logger=logger, attempts=1)
+            recognize=_page("daily"), label="settlement-entry", logger=logger, attempts=2)
         if not ok:
             raise RuntimeError("daily-settlement entry unverified")
     if not dry_run:
