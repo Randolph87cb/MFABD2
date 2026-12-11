@@ -90,14 +90,17 @@ class BatchTests(unittest.TestCase):
                 opening.assert_not_called(); click.assert_not_called()
 
     def test_one_transaction_failures_keep_pending_and_never_fallback(self):
-        for failure in (None, "reward", "post", "customer", "home", "day", "fee", "prerequisite", "no-work", "exclusive"):
+        for failure in (None, "residual", "reward", "post", "customer", "home", "day", "fee", "prerequisite", "no-work", "exclusive"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
                 root = Path(temporary); image = Image.new("RGB", (2304, 1296)); evidence = root / "evidence.png"; image.save(evidence)
                 business = {k: {"status": "empty" if failure == "no-work" else "ready", "title_y": 730, "seconds": 4000} for k in s.ITEMS}
                 business["regular_customers"] = {"status": "absent"}
                 after_business = {k: {"status": "empty", "title_y": 730, "seconds": 100} for k in s.ITEMS}
                 after_business["regular_customers"] = {"status": "absent"}
-                if failure == "post": after_business["fishing_basket"]["status"] = "ready"
+                if failure == "residual":
+                    for item in ("restaurant_income", "fishing_basket"):
+                        after_business[item].update(status="ready", seconds=900)
+                if failure == "post": after_business["fishing_basket"].update(status="ready", seconds=4000)
                 if failure == "customer": after_business["regular_customers"]["status"] = "empty"
                 details = {"resources": ("1,236,063", "0/180", "0/60")}
                 rows = {k: {"action": "完成", "y": 500 + 144 * i}
@@ -133,15 +136,15 @@ class BatchTests(unittest.TestCase):
                 click = stack.enter_context(patch.object(b, "_click"))
                 if failure == "exclusive": stack.enter_context(patch.object(b, "_write_record", side_effect=FileExistsError("exclusive conflict")))
                 ok, _ = b.run_settlement_batch(dry_run=False, log_root=root / "first")
-                self.assertEqual(ok, failure in (None, "fee", "prerequisite", "no-work"))
+                self.assertEqual(ok, failure in (None, "residual", "fee", "prerequisite", "no-work"))
                 path = root / "state/2026-12-04/batch.json"
                 if failure in ("fee", "prerequisite", "no-work", "exclusive"):
                     self.assertFalse(path.exists()); click.assert_not_called()
                 else:
                     record = json.loads(path.read_text(encoding="utf-8"))
-                    self.assertEqual(record["status"], "completed" if failure is None else "action_pending")
+                    self.assertEqual(record["status"], "completed" if failure in (None, "residual") else "action_pending")
                     self.assertEqual([c.args[3] for c in click.call_args_list].count("daily_batch_once"), 0 if failure == "day" else 1)
-                    if failure:
+                    if failure not in (None, "residual"):
                         click.reset_mock(); self.assertFalse(b.run_settlement_batch(dry_run=False, log_root=root / "retry")[0]); click.assert_not_called()
 
     def test_partial_business_coverage_does_not_skip_other_items(self):

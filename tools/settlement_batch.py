@@ -355,7 +355,7 @@ def _original_fee_post(record):
     return verified[:2]
 
 
-def _account_batch(hwnd, logger, record, path, day, *, reserved=None):
+def _account_batch(hwnd, logger, record, path, day):
     """Only inspect postconditions and navigate; never dispatch a claim here."""
     balances = record.get("accounting_balances", record["home_balances"])
     _top(hwnd, logger, label="batch-post-top")
@@ -367,9 +367,11 @@ def _account_batch(hwnd, logger, record, path, day, *, reserved=None):
             raise RuntimeError("batch post resources changed; pending, never replay")
         for item, changed in sample[2].items():
             prior = record["business"][item]
-            # Settlement can retain a residual accumulation time. Re-reading
-            # two lower timers proves a reset without assuming it reset to zero.
-            if changed["status"] == "ready" and reserved is None:
+            # A free button can remain enabled with residual accumulation even
+            # immediately after settlement. Both first and resumed accounting
+            # require the same two-frame timer reset, not a disabled button.
+            # A newly enabled row without an original timed claim is no proof.
+            if changed["status"] == "ready" and (prior["status"] != "ready" or "seconds" not in prior):
                 raise RuntimeError("business reward still ready; pending, never replay")
             if item == "regular_customers" and changed["status"] != "absent":
                 raise RuntimeError("customer settlement not completed/absent; pending, never replay")
@@ -428,7 +430,7 @@ def run_settlement_batch(*, dry_run, log_root):
                 raise RuntimeError("settlement input unresolved; read-only accounting required, never replay")
         receipt = batch_receipt(day)
         if receipt and receipt["status"] == "action_pending":
-            _, reserved = _pending_sources(receipt, day)
+            _pending_sources(receipt, day)
             fee_post = _original_fee_post(receipt)
             if dry_run:
                 return _done(logger, "dry-run pending batch evidence verified; no navigation or journal change")
@@ -447,7 +449,7 @@ def run_settlement_batch(*, dry_run, log_root):
             logger.event(action="batch_accounting_resume", reserved_at=receipt["reserved_at"], claim_input=False)
             accounting = {**receipt, "reconciliation": "same_day_readonly", "fee_post": fee_post,
                           "accounting_home_before": [sample[2] for sample in homes], "accounting_balances": balances}
-            return _account_batch(hwnd, logger, accounting, STATE_ROOT / day / "batch.json", day, reserved=reserved)
+            return _account_batch(hwnd, logger, accounting, STATE_ROOT / day / "batch.json", day)
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
