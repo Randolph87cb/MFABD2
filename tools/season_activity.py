@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import math
 import time
 from pathlib import Path
 
@@ -57,7 +58,13 @@ def _home_balance(image, entries, box):
     if len(numbers) > 1:
         return None  # Conflicting or duplicate values must not be selected.
     if len(candidates) == 1 and numbers:
-        return _one(entries, HOME_BALANCE_PATTERN, box)  # Retain confidence gate.
+        if not math.isfinite(numbers[0][3]):
+            return None
+        value = _one(entries, HOME_BALANCE_PATTERN, box)
+        if value is not None:
+            return value
+        # A complete but uncertain whole-frame reading needs the same isolated
+        # re-read as an omitted/merged field. The crop still requires .95.
     return _crop_text(image, (left - 10, top - 5, right + 10, bottom + 5), HOME_BALANCE_PATTERN)
 
 

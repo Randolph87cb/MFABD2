@@ -68,7 +68,9 @@ def recognize_decor_balance(image: Image.Image) -> tuple[dict[str, int] | None, 
         title = one("格鲁菲餐厅", (150, 35, 345, 95), contains=True, crop_fallback=True, min_confidence=.90)
         employees = one("员工", (150, 1210, 260, 1270))
         customers = one("客人", (285, 1210, 400, 1270))
-        settlement = one("结算", (1880, 1150, 2150, 1230))
+        # A full restaurant keeps the same navigation/layout and daily counter.
+        # This is page identity only; neither button grants permission to claim.
+        settlement = one("结算|已满", (1880, 1150, 2150, 1230))
         total = one(r"(0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)", (1395, 40, 1535, 90), crop_fallback=True)
         daily = one(r"每日(0|[1-9]\d?)/20", (1380, 90, 1510, 130), crop_fallback=True)
         house = np.asarray(image.convert("RGB"))[48:82, 2140:2175]

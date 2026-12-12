@@ -248,19 +248,25 @@ def enter_settlement_restaurant(*, dry_run, log_root):
             return True, "dry-run restaurant navigation; no input"
         row = read_business_item(image, "restaurant_income", details)
         from restaurant_decor import recognize_decor_balance
+        def destination(frame):
+            reading, info = recognize_decor_balance(frame)
+            return reading is not None, {**info, "reading": reading}
         resources = details["resources"]
         for attempt in range(2):
             _click(hwnd, image, (666, row["title_y"]), "settlement_restaurant_arrow" + ("_recovery" if attempt else ""), logger)
             try:
-                _wait(hwnd, logger, "settlement-restaurant", lambda frame: (
-                    (reading := recognize_decor_balance(frame)[0]) is not None, {"reading": reading}))
+                _wait(hwnd, logger, "settlement-restaurant", destination)
                 return True, "restaurant entered without claiming"
             except RuntimeError:
                 if attempt:
                     raise
                 image = safe_capture_client(hwnd, logger=logger)
+                found, info = destination(image)
+                capture = logger.save_image(image, "restaurant-retry-source.png")
+                logger.event(action="restaurant_retry_destination", found=found, details=info, screenshot=str(capture))
+                if found:
+                    return True, "restaurant entered without claiming"
                 state, fresh = recognize_settlement_page(image)
-                logger.save_image(image, "restaurant-retry-source.png")
                 if state != "daily" or fresh["resources"] != resources:
                     raise RuntimeError("restaurant destination/source unverified; no retry")
                 changed = read_business_item(image, "restaurant_income", fresh)
@@ -317,7 +323,9 @@ def batch_covers(item):
     for path in STATE_ROOT.glob("*/batch.json"):
         record = _load_record(path, path.parent.name, "batch")
         if record["status"] != "completed":
-            raise RuntimeError("batch input unresolved; read-only accounting required, never replay")
+            raise RuntimeError("batch input unresolved; read-only accounting required, never replay; "
+                               f"journal={path}; day={record.get('game_day')}; status={record.get('status')}; "
+                               f"reserved_at={record.get('reserved_at')}; current_day={day}")
         if path.parent.name == day:
             current = record
     return bool(current and item in current.get("coverage", []))

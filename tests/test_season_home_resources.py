@@ -44,13 +44,19 @@ class SeasonHomeResourceTests(unittest.TestCase):
                     self.assertIsNotNone(match)
                     self.assertEqual(match.group(), expected)
 
-    def test_uncertain_and_duplicate_values_do_not_retry_into_success(self):
+    def test_invalid_confidence_and_duplicate_values_do_not_retry_into_success(self):
         box = season.HOME_BALANCE_BOXES[0]
-        for entries in ([(1279, 68, "180,486", .94)], [(1279, 68, "180,486", float("nan"))],
+        for entries in ([(1279, 68, "180,486", float("nan"))],
                         [(1279, 68, "180,486", .99)] * 2):
             with patch.object(season, "_crop_text") as crop:
                 self.assertIsNone(season._home_balance(self.image, entries, box))
                 crop.assert_not_called()
+
+    def test_uncertain_whole_frame_value_rereads_crop_with_numeric_gate_unchanged(self):
+        box = season.HOME_BALANCE_BOXES[0]
+        match = season._home_balance(self.image, [(1279, 68, "180,486", .94)], box)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(), "180,486")
 
     def test_value_crops_work_on_an_earlier_season(self):
         with Image.open(FIXTURES / "season-home-before.png") as image:
@@ -66,7 +72,8 @@ class SeasonHomeResourceTests(unittest.TestCase):
                                    ("180486", .99, 1), ("180,486", .99, 2)):
             with self.subTest(text=text, score=score, count=count), patch(
                     "chapter_collection._entries", return_value=[(50, 50, text, score)] * count):
-                self.assertIsNone(season._home_balance(self.image, [], season.HOME_BALANCE_BOXES[0]))
+                for entries in ([], [(1279, 68, "180,486", .94)]):
+                    self.assertIsNone(season._home_balance(self.image, entries, season.HOME_BALANCE_BOXES[0]))
 
     def test_both_recheck_flows_reach_verified_entry_and_log_field_failure(self):
         original_entries = season._entries

@@ -10,6 +10,7 @@ import chapter_collection as chapter
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, click_ratio_logged, prepare_actionable_home, wait_for_recognition
+from season_activity import HOME_BALANCE_BOXES, _home_balance
 
 
 def recognize_probe_map(image):
@@ -74,9 +75,9 @@ def recognize_probe_home(image):
         return False, details
     try:
         entries = chapter._entries(image)
-        balance = chapter._one(entries, r"[1-9]\d{0,2}(?:,\d{3})+|0|[1-9]\d{0,2}",
-                               (1560, 40, 1750, 95))
-        return bool(balance), {**details, "balance": int(balance.group().replace(",", "")) if balance else None}
+        balance = _home_balance(image, entries, HOME_BALANCE_BOXES[2])
+        return bool(balance), {**details, "balance": int(balance.group().replace(",", "")) if balance else None,
+                               "balance_box": HOME_BALANCE_BOXES[2]}
     except Exception as exc:
         return False, {"error": repr(exc)}
 
@@ -146,10 +147,15 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
         if not ok:
             stop(reason)
         found, home_before = recognize_probe_home(image)
+        logger.event(action="probe_home_check", found=found, details=home_before)
         if not found:
             stop("主页药剂余额或尺寸未确认")
         if dry_run:
             return True, "dry-run planned Lugo probe read-only recheck; no input or state write"
+        time.sleep(2)
+        image, home_stable = wait(recognize_probe_home, "probe-home-before")
+        if home_stable["balance"] != home_before["balance"]:
+            stop("探查复核前主页两帧药剂余额变化")
         click(image, (2033, 1170), "probe_collection_entry")
         image, details = wait(page({"collection", "chapter_card"}), "probe-collection")
         if details["state"] == "collection":
@@ -182,7 +188,7 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
         click(image, (2008, 1214), "probe_restore_tab_one")
         image, _ = wait(recognize_probe_return_field, "probe-tab-one")
         click(image, (2157, 68), "probe_return_home")
-        image, home_after = wait(recognize_probe_home, "probe-home", timeout=45)
+        image, home_after = two(recognize_probe_home, "probe-home", ("balance",))
         if home_after["balance"] != home_before["balance"]:
             stop("只读返回后药剂余额变化")
         reason = (f"卢戈镇探查只读复核：采集 {before['collected']}/{before['limit']}，"

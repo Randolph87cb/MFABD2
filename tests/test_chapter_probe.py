@@ -102,7 +102,7 @@ class ProbeFlowTests(unittest.TestCase):
                 details = {"collected": 0, "limit": 3}
             elif label.startswith("probe-talent-"):
                 details = {"cost": 2, "balance": 1216363}
-            elif label == "probe-home":
+            elif label.startswith("probe-home"):
                 details = {"balance": 1216363}
             if change and label == change[0]:
                 details[change[1]] = change[2]
@@ -129,7 +129,7 @@ class ProbeFlowTests(unittest.TestCase):
         self.assertTrue(result[0], result)
         self.assertIn("未施放或拾取", result[1])
         self.assertEqual(calls[-1][0], "probe_return_home")
-        self.assertEqual(captures[-1], "probe-home")
+        self.assertEqual(captures[-1], "probe-home-2")
         # Card text/cost/upgrade is never an input target, even with ample potions.
         self.assertFalse(any(940 < point[1] * 1296 < 1240 and point[0] * 2304 < 1700 for _, point in calls))
         self.assertEqual(sum(key == "probe_talent_page" for key, _ in calls), 1)
@@ -154,7 +154,8 @@ class ProbeFlowTests(unittest.TestCase):
         for change in (("probe-map-2", "collected", 1), ("probe-talent-2", "cost", 3),
                        ("probe-talent-2", "balance", 1216361), ("probe-talent-1", "balance", 1),
                        ("probe-map-after-1", "collected", 1), ("probe-map-after-2", "collected", 1),
-                       ("probe-home", "balance", 1216361)):
+                       ("probe-home-before", "balance", 1216361),
+                       ("probe-home-1", "balance", 1216361), ("probe-home-2", "balance", 1216361)):
             result, _, _ = self.run_flow(change=change)
             self.assertFalse(result[0], change)
 

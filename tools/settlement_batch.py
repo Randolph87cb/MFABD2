@@ -425,9 +425,12 @@ def run_settlement_batch(*, dry_run, log_root):
     try:
         day = game_day_key()
         for path in STATE_ROOT.glob("*/*.json"):
-            if (json.loads(path.read_text(encoding="utf-8")).get("status") != "completed"
+            prior = json.loads(path.read_text(encoding="utf-8"))
+            if (prior.get("status") != "completed"
                     and path != STATE_ROOT / day / "batch.json"):
-                raise RuntimeError("settlement input unresolved; read-only accounting required, never replay")
+                raise RuntimeError("settlement input unresolved; read-only accounting required, never replay; "
+                                   f"journal={path}; day={prior.get('game_day')}; status={prior.get('status')}; "
+                                   f"reserved_at={prior.get('reserved_at')}; current_day={day}")
         receipt = batch_receipt(day)
         if receipt and receipt["status"] == "action_pending":
             _pending_sources(receipt, day)
