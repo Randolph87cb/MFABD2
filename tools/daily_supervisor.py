@@ -165,6 +165,41 @@ def _latest_mtime(path: Path) -> float:
     return latest
 
 
+def _state_log_references(project_root: Path) -> set[Path]:
+    """Receipts still depend on their screenshots, including historical ones."""
+    project_root = project_root.resolve(strict=False)
+    logs_root = project_root / "logs"
+    references: set[Path] = set()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+        elif isinstance(value, str) and value:
+            try:
+                path = Path(value)
+                path = (path if path.is_absolute() else project_root / path).resolve(strict=False)
+                if path.is_relative_to(logs_root):
+                    # Keep log_root references and missing files too: neither
+                    # an incomplete receipt nor a deleted image permits replay.
+                    references.add(path)
+            except (OSError, ValueError):
+                pass
+
+    for journal in (project_root / "state").rglob("*.json"):
+        try:
+            collect(json.loads(journal.read_text(encoding="utf-8-sig")))
+        except (OSError, ValueError):
+            # An unreadable receipt may reference any old day. Fail closed for
+            # cleanup only; leave the automation's own validation to its runner.
+            print(f"[日志保留] 状态记录无法读取，跳过日志清理：{journal}", file=sys.stderr)
+            return {logs_root}
+    return references
+
+
 def prune_old_logs(
     project_root: Path,
     *,
@@ -172,12 +207,13 @@ def prune_old_logs(
     now: datetime | None = None,
     active_paths: Iterable[Path] = (),
 ) -> list[Path]:
-    """Remove dated run directories older than the retention window."""
+    """Remove expired dated runs only when no state or active path needs them."""
     logs_root = (project_root / "logs").resolve(strict=False)
     cutoff = (now or datetime.now().astimezone()).timestamp() - timedelta(
         days=retention_days
     ).total_seconds()
     protected = {path.resolve(strict=False) for path in active_paths}
+    protected.update(_state_log_references(project_root))
     removed: list[Path] = []
     for group_name in RETAINED_LOG_GROUPS:
         group = logs_root / group_name
@@ -187,7 +223,7 @@ def prune_old_logs(
             if not child.is_dir() or child.is_symlink() or not DATED_DIRECTORY.match(child.name):
                 continue
             resolved = child.resolve(strict=False)
-            if resolved in protected or any(parent in protected for parent in resolved.parents):
+            if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in protected):
                 continue
             if not resolved.is_relative_to(logs_root):
                 continue

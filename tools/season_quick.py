@@ -99,13 +99,17 @@ def _load(day):
     current = None
     for path in STATE_ROOT.glob("*.json"):
         record = json.loads(path.read_text(encoding="utf-8"))
+        context = (f"journal={path}; day={record.get('game_day')}; status={record.get('status')}; "
+                   f"reserved_at={record.get('reserved_at')}; current_day={day}")
         if record.get("version") != 1 or record.get("game_day") != path.stem or record.get("stage") != 5:
-            raise RuntimeError("invalid season quick record")
+            raise RuntimeError("invalid season quick record; " + context)
         if record.get("status") != "completed":
-            raise RuntimeError("season quick input pending; read-only accounting required, no replay")
+            raise RuntimeError("season quick input pending; read-only accounting required, no replay; " + context)
         files = [record.get("reward", ""), record.get("home_screenshot", ""), *record.get("post", [])]
-        if len(record.get("post", [])) != 2 or not all(Path(p).is_file() for p in files):
-            raise RuntimeError("season quick evidence missing")
+        missing = [p for p in files if not Path(p).is_file()]
+        if len(record.get("post", [])) != 2 or missing:
+            raise RuntimeError("season quick evidence missing; never replay; " + context +
+                               f"; post_count={len(record.get('post', []))}; missing_evidence=" + " | ".join(missing))
         if path.stem == day:
             current = record
     return current
