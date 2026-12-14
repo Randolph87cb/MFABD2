@@ -54,6 +54,36 @@ def _card_pixels(image: Image.Image) -> np.ndarray:
     return np.asarray(image.crop((180, 200, 2140, 1250)).convert("L").resize((392, 210)), dtype=np.int16)
 
 
+def _battle_row(image, heading_y, details):
+    # The collection remembers its scroll position. On the verified PC layout
+    # the two caption lines move with the section heading, not the page header.
+    left, top, right, bottom = 880, heading_y + 232, 1790, heading_y + 319
+    details.update(heading_y=heading_y, caption_roi=(left, top, right, bottom))
+    if bottom > image.height:
+        if _lower_track_visible(image):
+            return "collection_scroll", details
+        return "unknown", {**details, "error": "clipped battle row without a verified scroll track"}
+
+    # Read the captions together, isolated from the cover artwork and the
+    # next section. A fully visible but unverified row must not scroll again.
+    captions = [(x + left, y + top, text, score)
+                for x, y, text, score in _texts(image.crop((left, top, right, bottom)))]
+    details["captions"] = captions
+    points = {}
+    for name, x_min, x_max in (("冒险航线", 900, 1100), ("末日之书", 1220, 1430),
+                               ("黄金竞技场", 1520, 1780), ("火力战", 1220, 1430)):
+        matches = [(x, y, score) for x, y, text, score in captions if text == name]
+        if len(matches) != 1 or matches[0][2] < .95 or not x_min <= matches[0][0] <= x_max:
+            return "unknown", {**details, "error": f"unverified battle row caption: {name}"}
+        points[name] = matches[0][:2]
+    x, y = points["末日之书"]
+    if (any(abs(points[name][1] - y) > 12 for name in ("冒险航线", "黄金竞技场"))
+            or not 12 <= y - points["火力战"][1] <= 45):
+        return "unknown", {**details, "error": "battle row captions misaligned"}
+    # Click the centre of the observed cartridge, away from its + button.
+    return "collection", {**details, "point": (x, y - 140)}
+
+
 def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
     """Only observed pages authorize input; a dimmed control or dialog never does."""
     if image.size != (2304, 1296):
@@ -93,19 +123,10 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
         if (label("游戏卡珍藏集", (280, 20, 550, 95))
                 and label("查看战场奖励", (1770, 25, 2100, 95))
                 and collection_back_visible(image)):
-            target = one("末日之书", (1220, 350, 1430, 800))
-            if target:
-                x, y, _ = target
-                neighbors = [one(text, (left, y - 12, right, y + 12)) for text, left, right in (
-                    ("冒险航线", 900, 1100), ("黄金竞技场", 1520, 1780))]
-                if all(neighbors) and one("火力战", (1220, y - 45, 1430, y - 12)):
-                    # Click the centre of the observed cartridge, away from its + button.
-                    return "collection", {**details, "point": (x, y - 140)}
-            # The collection remembers its scroll position. Its header alone
-            # never authorizes selecting a partly clipped gameplay cartridge.
             heading = label("战斗玩法游戏卡带", (175, 150, 1100, 1240))
-            if heading and heading[1] > 500 and _lower_track_visible(image):
-                return "collection_scroll", {**details, "heading_y": heading[1]}
+            if not heading:
+                return "unknown", {**details, "error": "battle row heading missing or ambiguous"}
+            return _battle_row(image, round(heading[1]), details)
         if (title and back and one("最高伤害", (1120, 130, 1300, 200))
                 and one("每日可获得奖励", (1830, 130, 2140, 200))
                 and one("更换出战", (1480, 1150, 1720, 1230))

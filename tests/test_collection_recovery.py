@@ -51,6 +51,28 @@ class CollectionRecoveryTests(unittest.TestCase):
             image.paste("black", (2255, 1150, 2280, 1260))
             self.assertEqual(weekly.recognize_lastnight_page(image)[0], "unknown")
 
+    def test_battle_row_follows_scroll_but_missing_captions_do_not_grant_another_scroll(self):
+        with (Image.open(FIXTURES / "lastnight-collection-2304x1296.png") as source,
+              Image.open(FIXTURES / "lastnight-collection-clipped-dec08.png") as clipped):
+            # Keep the header and lower track fixed and move only the list.
+            for offset in (420, 710):
+                frame = clipped.copy()
+                frame.paste("black", (0, 140, 2220, 1296))
+                frame.paste(source.crop((0, 140, 2220, 1296 - offset)), (0, 140 + offset))
+                state, details = weekly.recognize_lastnight_page(frame)
+                self.assertEqual(state, "collection", details)
+                x, y = details["point"]
+                self.assertAlmostEqual(x, 1332, delta=5)
+                self.assertAlmostEqual(y, 352 + offset, delta=5)
+
+            for box in ((1230, 478, 1430, 516), (1230, 450, 1430, 478), (1560, 478, 1770, 516)):
+                covered = frame.copy()
+                left, top, right, bottom = box
+                covered.paste("black", (left, top + offset, right, bottom + offset))
+                state, details = weekly.recognize_lastnight_page(covered)
+                self.assertEqual(state, "unknown", details)
+                self.assertNotIn("point", details)
+
     def test_scroll_uses_track_and_waits_for_stationary_cards_before_selection(self):
         with (Image.open(FIXTURES / "lastnight-collection-clipped-dec08.png") as clipped,
               Image.open(FIXTURES / "lastnight-collection-selected-2304x1296.png") as moving,
