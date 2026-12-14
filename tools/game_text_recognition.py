@@ -114,8 +114,12 @@ GACHA_ITEM_DETAIL_LABEL_GROUPS = {
 
 ARENA_CARTRIDGE_LABEL_GROUPS = {
     "title": {
-        "region": (0.05, 0.00, 0.32, 0.10),
+        "region": (0.12, 0.015, 0.12, 0.06),
         "labels": ("游戏卡珍藏集",),
+    },
+    "battle_rewards": {
+        "region": (0.77, 0.015, 0.14, 0.06),
+        "labels": ("查看战场奖励",),
     },
     "gameplay_cards": {
         "region": (0.04, 0.34, 0.84, 0.36),
@@ -997,12 +1001,19 @@ def recognize_regular_customer_notes_labels(
     }
 
 
+def collection_back_visible(image: Image.Image) -> bool:
+    box = (round(image.width * 175 / 2304), round(image.height * 25 / 1296),
+           round(image.width * 240 / 2304), round(image.height * 95 / 1296))
+    back = np.asarray(image.crop(box).convert("RGB"))
+    return bool(back.size and np.mean(np.min(back, axis=2) > 200) > .75)
+
+
 def recognize_arena_cartridge_labels(
     image: Image.Image,
     *,
     session: LabelRecognitionSession | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Recognize the cartridge collection page from its title and gameplay row."""
+    """The fixed header stays visible even when the gameplay row is clipped."""
     grouped_texts, matches, error = _recognize_with_session(
         image,
         ARENA_CARTRIDGE_LABEL_GROUPS,
@@ -1010,19 +1021,30 @@ def recognize_arena_cartridge_labels(
     )
     if error is not None:
         return False, error
-    title_visible = bool(matches["title"])
+    header = ("title", "battle_rewards")
+    reread = session is not None and any(matches.get(name) for name in header)
+    for name in header:
+        config = ARENA_CARTRIDGE_LABEL_GROUPS[name]
+        label, = config["labels"]
+        visible = any(label in _normalize_text(t) for t in grouped_texts.get(name, []))
+        if not visible and reread:
+            cropped, _, error = _recognize_label_groups(image, {name: config})
+            if error is not None:
+                return False, error
+            grouped_texts[name] = cropped[name]
+            visible = any(label in _normalize_text(t) for t in cropped[name])
+        matches[name] = [label] if visible else []
+    ready = all(matches[name] for name in header) and collection_back_visible(image)
     gameplay_match_count = len(matches["gameplay_cards"])
-    is_collection = (
-        title_visible and gameplay_match_count >= 1
-    ) or gameplay_match_count >= 3
+    is_collection = ready or gameplay_match_count >= 3
     return is_collection, {
         "available": True,
         "texts": grouped_texts,
         "matches": matches,
-        "ready": title_visible,
-        "loading": is_collection and not title_visible,
+        "ready": ready,
+        "loading": is_collection and not ready,
         "requirements": {
-            "ready": {"title": 1, "gameplay_cards": 1},
+            "ready": {"title": 1, "battle_rewards": 1, "back": True},
             "loading": {"gameplay_cards": 3},
         },
     }
@@ -1046,6 +1068,12 @@ def recognize_arena_cartridge_bar_labels(
         "战斗玩法游戏卡带",
         "生活玩法游戏卡带",
     }
+    # A single collection heading used to match both variants and their
+    # shared substring. Count distinct, non-overlapping category names.
+    labels = ARENA_CARTRIDGE_BAR_LABEL_GROUPS["bottom_bar"]["labels"]
+    pattern = "|".join(sorted(labels, key=len, reverse=True))
+    matches["bottom_bar"] = sorted({label for text in grouped_texts["bottom_bar"]
+                                    for label in re.findall(pattern, _normalize_text(text))})
     is_bar = len(matches["bottom_bar"]) >= 3 and bool(
         gameplay_labels.intersection(matches["bottom_bar"])
     )

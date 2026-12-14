@@ -966,6 +966,9 @@ def classify_state(image: Image.Image) -> tuple[str, dict[str, Any]]:
     )
     details["arena_cartridge_text"] = arena_cartridge_text
     if arena_cartridge_match:
+        # Card names alone can appear before the header and its back button.
+        if not arena_cartridge_text.get("ready"):
+            return "loading", details
         return "arena_cartridge_collection", details
 
     bright_scene = full["bright_ratio"] > 0.62 and full["dark_ratio"] < 0.10

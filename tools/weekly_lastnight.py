@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from free_gacha import RunLogger
-from game_text_recognition import _ocr_engine, recognize_lastnight_result_labels
+from game_text_recognition import _ocr_engine, collection_back_visible, recognize_lastnight_result_labels
 from open_game import find_game_window
 from reward_flow import click_ratio_logged, prepare_actionable_home, swipe_ratio_logged, wait_for_recognition
 from weekly_arcade import _home
@@ -40,6 +40,18 @@ def _crop_matches(image: Image.Image, box: tuple[int, int, int, int], name: str,
         actual = np.asarray(image.convert("RGB").crop(box)).astype(float)
         expected = np.asarray(reference.convert("RGB")).astype(float)
     return actual.shape == expected.shape and float(np.mean(np.abs(actual - expected))) <= limit
+
+
+def _lower_track_visible(image: Image.Image) -> bool:
+    # The narrow track below the thumb is lighter than both sides. Do not
+    # click a card or the bright thumb when the list is already at the end.
+    strip = np.asarray(image.crop((2262, 1180, 2274, 1240)).convert("L"), dtype=float)
+    contrast = strip[:, 5:7].mean(axis=1) - np.maximum(strip[:, :3].mean(axis=1), strip[:, -3:].mean(axis=1))
+    return bool(np.mean((contrast > 15) & (contrast < 70)) > .8)
+
+
+def _card_pixels(image: Image.Image) -> np.ndarray:
+    return np.asarray(image.crop((180, 200, 2140, 1250)).convert("L").resize((392, 210)), dtype=np.int16)
 
 
 def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
@@ -80,7 +92,7 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
         back = bright((203, 49, 216, 73))
         if (label("游戏卡珍藏集", (280, 20, 550, 95))
                 and label("查看战场奖励", (1770, 25, 2100, 95))
-                and float(np.mean(np.min(np.asarray(image.convert("RGB").crop((175, 25, 240, 95))), axis=2) > 200)) > .75):
+                and collection_back_visible(image)):
             target = one("末日之书", (1220, 350, 1430, 800))
             if target:
                 x, y, _ = target
@@ -91,8 +103,9 @@ def recognize_lastnight_page(image: Image.Image) -> tuple[str, dict[str, Any]]:
                     return "collection", {**details, "point": (x, y - 140)}
             # The collection remembers its scroll position. Its header alone
             # never authorizes selecting a partly clipped gameplay cartridge.
-            if label("战斗玩法游戏卡带", (175, 150, 1100, 1160)):
-                return "collection_scroll", details
+            heading = label("战斗玩法游戏卡带", (175, 150, 1100, 1240))
+            if heading and heading[1] > 500 and _lower_track_visible(image):
+                return "collection_scroll", {**details, "heading_y": heading[1]}
         if (title and back and one("最高伤害", (1120, 130, 1300, 200))
                 and one("每日可获得奖励", (1830, 130, 2140, 200))
                 and one("更换出战", (1480, 1150, 1720, 1230))
@@ -226,9 +239,24 @@ def run_weekly_lastnight(*, dry_run: bool, log_root: Path,
             current_week()
             click_ratio_logged(hwnd, image, (x / 2304, y / 1296), key=key, logger=logger)
 
-        def wait(states, label, timeout=45, *, retry_result_damage=None):
+        def wait(states, label, timeout=45, *, retry_result_damage=None, scroll_source=None):
+            previous = None
+
             def recognize(frame):
+                nonlocal previous
                 state, details = recognize_lastnight_page(frame)
+                if scroll_source is not None:
+                    # The header is stationary while the cards are moving.
+                    # Require two settled observations before any next input.
+                    pixels = _card_pixels(frame)
+                    details["changed_fraction"] = float(np.mean(np.abs(pixels - scroll_source) > 20))
+                    stable = False
+                    if previous is not None and previous[0] == state:
+                        details["motion_fraction"] = float(np.mean(np.abs(pixels - previous[1]) > 20))
+                        stable = details["motion_fraction"] < .02
+                    previous = (state, pixels)
+                    if not stable:
+                        return False, {**details, "state": state}
                 result_ready = state != "result" or ("damage" in details and details["leave_available"])
                 return state in states and result_ready, {**details, "state": state}
             ok, frame, details = wait_for_recognition(hwnd, logger=logger, label=label,
@@ -247,10 +275,11 @@ def run_weekly_lastnight(*, dry_run: bool, log_root: Path,
         for attempt in range(3):
             if details["state"] == "collection":
                 break
-            current_week()
-            swipe_ratio_logged(hwnd, image, (.80, .78), (.80, .40),
-                               key=f"lastnight_collection_scroll_{attempt + 1}", duration=1.0, logger=logger)
-            image, details = wait({"collection", "collection_scroll"}, f"lastnight-collection-scroll-{attempt + 1}")
+            source = _card_pixels(image)
+            click(2268, 1210, f"lastnight_collection_scroll_{attempt + 1}")
+            time.sleep(.8)
+            image, details = wait({"collection", "collection_scroll"}, f"lastnight-collection-scroll-{attempt + 1}",
+                                  scroll_source=source)
         if details["state"] != "collection":
             raise RuntimeError("末日之书卡带未完整露出，未选择或开战")
         click(*details["point"], "lastnight_select_cartridge")
