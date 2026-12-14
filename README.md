@@ -73,7 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_daily_task.ps1
   发送失败会记录在监督日志中，
   不改变每日任务完成结果，也不触发游戏重跑；
 - 不启动识别标注网站；
-- 仅保留 `logs\daily`、`daily-check`、`supervisor`、`recovery` 中最近 7 天的日期日志；
+- 启动时按[截图与日志保留规则](#截图与日志保留规则)检查四组日期日志，默认保留 7 天，受保护的批次可保留更久；
 - 当前可运行阶段没有全部完成时，在当前目录创建 Codex 线程，读取日志并参考
   `.external\MFABD2-reference`；修复后使用正常状态机重试未完成阶段，最多修复两轮；
 - 独立阶段失败会保留失败记录，确认恢复主页后继续后项；登录失败、维护或无法恢复主页时停止。
@@ -94,13 +94,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_daily_task.ps1
   开发线程结束只代表该轮结束，模块是否可启用与次日实测结果分别记录在路线图和每日日志；
   证据不足的功能保持关闭，开发失败也不会触发当天日常重跑。
 
-只检查监督器、Codex 和本地参考仓库，不启动游戏：
+以下命令检查监督器、Codex 和本地参考仓库，不启动游戏。**即使传入 `-Check`，监督器也会先执行过期日志清理**，只读盘点时不要运行。
 
 ```powershell
 $Task = Get-ScheduledTask -TaskName BrownDust2DailyAutomation
 $Check = Start-Process -FilePath $Task.Actions[0].Execute -ArgumentList ($Task.Actions[0].Arguments + " -Check") -NoNewWindow -Wait -PassThru
 $Check.ExitCode
 ```
+
+### 截图与日志保留规则
+
+**现有自动清理。** [监督器](tools/daily_supervisor.py)启动时调用 `prune_old_logs`，只检查 `logs/` 下
+`daily`、`daily-check`、`supervisor`、`recovery` 四组中的日期目录。按目录及其内容的最后修改时间计算，
+超过 `--retention-days`（默认 7 天）才会尝试整目录删除。当前运行目录、当天监督目录和
+`state/**/*.json` 引用的路径会保护相应批次。任一状态文件读取或解析失败时，本轮跳过清理。
+`logs/manual/` 不在自动清理范围内，监督器也没有按容量淘汰截图的逻辑。
+
+**新增人工复核规则。** 以下上限用于安排复核，不会改变监督器、计划任务或现有回执。以每批最后写入时间计算保留期。
+
+| 截图范围 | 普通过程截图保留期 | 容量上限 | 复核时机 |
+| --- | --- | --- | --- |
+| 上述四组自动测试截图 | 默认 7 天，跟随监督器保留参数 | 四组合计 6 GiB | 每轮启动前看余量，收尾时核对新增截图 |
+| `logs/manual/`（含 `cli-control/`）及已确认归属的独立手测批次 | 14 天 | 合计 2 GiB | 每次手动测试结束，按独立运行批次复核 |
+
+- 从项目根目录单独运行脚本时，手测批次也可能在 `logs/free_gacha/` 或 `logs/daily_arena/`。先核对实际输出位置和调用来源，已计入自动测试的批次不重复统计。固定覆盖的探针截图（如 `printwindow_probe.png`）、自定义外部路径和归属不明的文件不纳入批量清理。
+- 新增截图优先记录关键状态变化、操作前后、结算确认和失败现场。连续相同画面仅在不影响识别回放和验收时减少重复采集。
+- 人工复核先排除在用批次、状态与回执引用、未决操作、未结案失败、迁移验收、人工标注和唯一复现样本。保留原路径及关联记录，禁止为释放空间改写状态或重放操作。新增保护项需在下次监督器启动前核对，现有程序不会自动识别所有例外。
+- 每次复核列出已过期、无引用的普通截图及预计可释放量，按当次授权处理。超限时优先复核最旧批次，仍超限则报告受保护的占用，不缩短保留期或整组清空日志。跳过联接、符号链接和共享硬链接，状态不可读或关联不明时暂停清理。
 
 ### 完成通知配置与订阅
 
