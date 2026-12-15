@@ -189,22 +189,62 @@ def same_claim_source(first, second):
     return True
 
 
+def _list_anchors(entries):
+    pattern = "|".join([*TITLES.values(), *CLAIM_TITLES.values(), "狩猎场", "圣石洞穴", "助手工作情况"])
+    anchors = {}
+    for x, y, text, score in entries:
+        if (350 <= x <= 720 and 145 <= y <= 1160 and score >= .90
+                and re.fullmatch(pattern, text)):
+            key = re.sub("[一－—-]", "-", text)
+            if key in anchors:
+                return {}  # Ambiguous rows cannot establish a stable layout.
+            anchors[key] = y
+    return anchors
+
+
+def _reread_list_anchors(image, anchors):
+    """Recover grey titles from this frame's whole column, never the other frame's y."""
+    left, top, right, bottom = 350, 120, 720, 1176
+    crop = ImageOps.autocontrast(image.crop((left, top, right, bottom)).convert("L")).convert("RGB")
+    local = _entries(crop.resize((crop.width * 2, crop.height * 2)))
+    reread = _list_anchors((left + x / 2, top + y / 2, text, score) for x, y, text, score in local)
+    if any(abs(anchors[key] - reread[key]) > 3 for key in anchors.keys() & reread.keys()):
+        return {}
+    # Keep the original measurements. Unexpected additional rows must also
+    # fail the caller's exact layout comparison.
+    return {**reread, **anchors}
+
+
 def _settled_list(hwnd, logger, label):
     """Page identity can appear mid-swipe; require two matching list layouts."""
     previous = None
-    pattern = "|".join([*TITLES.values(), "狩猎场", "圣石洞穴", "任务奖励", "玩法奖励",
-                        "免费抽抽乐[一－—-](?:服装|装备)", "助手工作情况"])
 
     def recognize(image):
         nonlocal previous
         state, details = recognize_settlement_page(image)
-        anchors = {re.sub("[一－—-]", "-", text): y for x, y, text, score in details.get("texts", [])
-                   if 350 <= x <= 720 and 145 <= y <= 1160 and score >= .90
-                   and re.fullmatch(pattern, text)}
-        stable = (state == "daily" and len(anchors) >= 2 and previous is not None
-                  and anchors.keys() == previous.keys()
-                  and all(abs(y - previous[text]) <= 3 for text, y in anchors.items()))
-        previous = anchors if state == "daily" and len(anchors) >= 2 else None
+        anchors = _list_anchors(details.get("texts", []))
+        current = (image, anchors) if state == "daily" and len(anchors) >= 2 else None
+        stable = False
+        if current and previous:
+            prior_image, prior = previous
+            shared = anchors.keys() & prior.keys()
+            if len(shared) >= 2 and all(abs(anchors[k] - prior[k]) <= 3 for k in shared):
+                # Full-frame OCR may join a grey title to its adjacent link icon.
+                # Require every differing title on both frames, even in reverse order.
+                expected = anchors.keys() | prior.keys()
+                if prior.keys() != anchors.keys():
+                    prior_missing = expected - prior.keys()
+                    current_missing = expected - anchors.keys()
+                    if prior_missing:
+                        prior = _reread_list_anchors(prior_image, prior)
+                    if current_missing:
+                        anchors = _reread_list_anchors(image, anchors)
+                    details = {**details, "list_reread": {
+                        "previous": sorted(prior_missing), "current": sorted(current_missing),
+                        "previous_anchors": prior}}
+                stable = (anchors.keys() == prior.keys() == expected
+                          and all(abs(anchors[k] - prior[k]) <= 3 for k in expected))
+        previous = current
         return stable, {**details, "state": state, "list_anchors": anchors, "list_stable": stable}
 
     return _wait(hwnd, logger, label, recognize)

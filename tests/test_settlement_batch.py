@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -12,6 +12,57 @@ import settlement_batch as b
 import daily_settlement as s
 
 FIXTURES = Path(__file__).parent / "fixtures/recognition"
+
+
+class ListStabilityTests(unittest.TestCase):
+    def compare(self, first, second):
+        def wait(hwnd, logger, label, recognize):
+            for index, (image, entries) in enumerate((first, second)):
+                with patch.object(b, "recognize_settlement_page", return_value=("daily", {"texts": entries})):
+                    ok, details = recognize(image)
+                if not index:
+                    self.assertFalse(ok)
+            return ok, details
+
+        with patch.object(b, "_wait", side_effect=wait):
+            return b._settled_list(1, MagicMock(), "batch-list")
+
+    def test_disputed_grey_heading_must_be_visible_in_its_own_frame(self):
+        with Image.open(FIXTURES / "settlement-business-residual-dec11-1.png") as source:
+            image = source.convert("RGB")
+        state, details = b.recognize_settlement_page(image)
+        self.assertEqual(state, "daily")
+        entries = details["texts"]
+        distorted = [(x, y, text + "图标" if text == "圣石洞穴" else text, score)
+                     for x, y, text, score in entries]
+        self.assertNotEqual(entries, distorted)
+        covered = image.copy()
+        covered.paste("black", (350, 565, 720, 620))
+        for candidate, expected in ((image, True), (covered, False)):
+            for reverse in (True, False):
+                pair = [(image, entries), (candidate, distorted)]
+                ok, observed = self.compare(*(pair[::-1] if reverse else pair))
+                self.assertEqual(ok, expected, (candidate is covered, reverse))
+                self.assertEqual(observed["list_reread"]["previous" if reverse else "current"], ["圣石洞穴"])
+
+    def test_reread_rejects_motion_conflict_ambiguity_and_incomplete_titles(self):
+        image = Image.new("RGB", (2304, 1296))
+        shared = [(430, 300, "任务奖励", .99), (430, 445, "玩法奖励", .99)]
+        full = shared + [(430, 590, "助手工作情况", .99)]
+        # Coordinates in the 2x title column. The full frame lost the third title.
+        anchor = (160, 940, "助手工作情况", .99)
+        for local, stable in (([anchor], True), ([anchor, anchor], False),
+                              ([(160, 950, anchor[2], .99)], False),
+                              ([(160, 940, anchor[2], .89)], False),
+                              ([(160, 940, "助手工作", .99)], False),
+                              ([anchor, (160, 1200, "狩猎场", .99)], False),
+                              ([anchor, (160, 400, "任务奖励", .99)], False)):
+            with self.subTest(local=local), patch.object(b, "_entries", return_value=local):
+                self.assertEqual(self.compare((image, full), (image, shared))[0], stable)
+        with patch.object(b, "_entries") as reread:
+            self.assertFalse(self.compare((image, full), (image, full + [full[-1]]))[0])
+            self.assertFalse(self.compare((image, full), (image, shared[:1]))[0])
+            reread.assert_not_called()
 
 
 class BatchTests(unittest.TestCase):
