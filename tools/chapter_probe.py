@@ -15,6 +15,11 @@ from season_activity import HOME_BALANCE_BOXES, _home_balance
 
 def recognize_probe_map(image):
     state, details = chapter.recognize_chapter_page(image)
+    details = {**details, "state": state}
+    if state == "field":
+        # A loading indicator can leave the town and mini-map visible behind it.
+        loading, _ = chapter.classify_state(image)
+        details["network_loading"] = loading in {"loading", "restaurant_loading"}
     if state not in {"map_ready", "map_cooldown"}:
         return False, details
     count = chapter._one(details["texts"], r"([0-3])/3", (385, 1185, 460, 1230))
@@ -142,6 +147,12 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
     def click(image, point, key):
         click_ratio_logged(hwnd, image, (point[0] / 2304, point[1] / 1296), key=key, logger=logger)
 
+    def read_map(image, source, key, label):
+        return chapter.open_lugo_map(
+            hwnd, image, source, logger=logger, key=key, label=label,
+            recognize=recognize_probe_map, fields=("collected", "limit"),
+            click=click, wait=wait_for_recognition)
+
     try:
         ok, image, reason = prepare_actionable_home(hwnd, logger=logger, dry_run=dry_run)
         if not ok:
@@ -162,9 +173,8 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
             click(image, (2268, 164), "probe_story_scroll")
             image, details = wait(page({"chapter_card"}), "probe-story-card")
         click(image, details["chapter_one_point"], "probe_chapter_one")
-        image, _ = wait(page({"field"}), "probe-arrival", timeout=90)
-        click(image, (247, 201), "probe_map")
-        image, before = two(recognize_probe_map, "probe-map", ("collected", "limit"))
+        image, source = wait(page({"field"}), "probe-arrival", timeout=90)
+        image, before = read_map(image, source, "probe_map", "probe-map")
         click(image, (208, 60), "probe_map_back")
         image, _ = wait(page({"field"}), "probe-field")
         click(image, (2194, 1215), "probe_tab_three")
@@ -179,9 +189,8 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path):
                      cost=talent["cost"], balance=talent["balance"], cast=False)
         # The card label itself casts the skill. Only the top-left back is allowed.
         click(image, (208, 60), "probe_talent_back")
-        image, _ = wait(recognize_probe_return_field, "probe-return-field")
-        click(image, (247, 201), "probe_verify_map")
-        image, after = two(recognize_probe_map, "probe-map-after", ("collected", "limit"))
+        image, source = wait(recognize_probe_return_field, "probe-return-field")
+        image, after = read_map(image, source, "probe_verify_map", "probe-map-after")
         if any(before[key] != after[key] for key in ("collected", "limit")):
             stop("探查采集计数发生变化，不记只读完成")
         image, _ = return_probe_map(hwnd, image, logger=logger, expected=after)

@@ -334,13 +334,15 @@ class ChapterFlowTests(unittest.TestCase):
     def run_flow(self, root, *, cooldown=False, fail=None, change=None, dry_run=False,
                  used=0, balance=1212183, scene="circle", day_change=False,
                  collection_images=None, arrival_image=None, map_images=None, clicks=None,
-                 talent_field_image=None, talent_images=None, result_map_images=None):
+                 talent_field_image=None, talent_images=None, result_map_images=None, lost_result_source=None):
         image = Image.new("RGB", (2304, 1296))
         events = []
         checks = []
         field = dict(state="field", scene=scene, empty_slot=True, portal_hand=True, ground_portal=False)
         def wait(hwnd, *, label, recognize, **_):
             checks.append(label)
+            if lost_result_source is not None and label in {"chapter-after-talent", "chapter-result-1"}:
+                return label == "chapter-after-talent", lost_result_source, field
             if result_map_images and label in {"chapter-result-1", "chapter-result-2"}:
                 candidate = result_map_images[int(label[-1]) - 1]
                 found, values = recognize(candidate)
@@ -391,6 +393,7 @@ class ChapterFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(chapter, "find_game_window", return_value=123))
             stack.enter_context(patch.object(chapter, "prepare_actionable_home", return_value=(True, image, "home")))
             stack.enter_context(patch.object(chapter, "wait_for_recognition", side_effect=wait))
+            stack.enter_context(patch.object(chapter, "safe_capture_client", return_value=lost_result_source))
             stack.enter_context(patch.object(chapter, "click_ratio_logged", side_effect=click))
             stack.enter_context(patch.object(chapter.time, "sleep"))
             if day_change:
@@ -541,6 +544,19 @@ class ChapterFlowTests(unittest.TestCase):
                 if "chapter_cast_absorb_once" in events:
                     record = json.loads((root / "state" / (DAY + ".json")).read_text(encoding="utf-8"))
                     self.assertEqual(record["status"], "action_pending")
+
+    def test_lost_result_map_can_only_repeat_navigation_after_cast(self):
+        field = load("chapter-probe-return-field")
+        for fail in (None, "chapter-result-retry-1", "chapter-result-2"):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (ok, reason), events, checks = self.run_flow(root, lost_result_source=field, fail=fail)
+                self.assertEqual(ok, fail is None, reason)
+                self.assertEqual(events.count("chapter_cast_absorb_once"), 1)
+                self.assertEqual(events.count("chapter_result_map_recovery"), 1)
+                self.assertEqual("chapter-result-2" in checks, fail != "chapter-result-retry-1")
+                record = json.loads((root / "state" / (DAY + ".json")).read_text(encoding="utf-8"))
+                self.assertEqual(record["status"], "action_pending" if fail else "completed")
 
     def test_exhausted_insufficient_or_nonempty_slot_never_cast(self):
         for options in (dict(used=7), dict(balance=9),

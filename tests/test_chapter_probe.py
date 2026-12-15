@@ -83,13 +83,15 @@ class ProbeRecognitionTests(unittest.TestCase):
 
 class ProbeFlowTests(unittest.TestCase):
     def run_flow(self, *, fail=None, change=None, nonempty=False, dry_run=False, no_window=False,
-                 collection_image=None):
+                 collection_image=None, lost_map=None):
         home = load("chapter-probe-home")
         calls = []
         captures = []
 
         def wait(hwnd, *, recognize, label, **kwargs):
             captures.append(label)
+            if lost_map and label in {"probe-return-field", "probe-map-after-1"}:
+                return label == "probe-return-field", lost_map[0], lost_map[1]
             if collection_image is not None and label in {"probe-collection", "probe-story-card"}:
                 found, details = recognize(collection_image)
                 return found, collection_image, details
@@ -118,7 +120,10 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "wait_for_recognition", side_effect=wait))
             stack.enter_context(patch.object(probe, "click_ratio_logged", side_effect=click))
             stack.enter_context(patch.object(probe, "safe_capture_client", return_value=home))
-            stack.enter_context(patch.object(probe, "recognize_probe_map", return_value=(False, {})))
+            stack.enter_context(patch.object(probe.chapter, "safe_capture_client",
+                                             return_value=lost_map[2] if lost_map else home))
+            stack.enter_context(patch.object(probe, "recognize_probe_map",
+                                             return_value=lost_map[3] if lost_map else (False, {})))
             stack.enter_context(patch.object(probe.time, "sleep"))
             result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary))
             self.assertFalse(list(Path(temporary).rglob("*.json")), "read-only flow must not write collection state")
@@ -133,6 +138,37 @@ class ProbeFlowTests(unittest.TestCase):
         # Card text/cost/upgrade is never an input target, even with ample potions.
         self.assertFalse(any(940 < point[1] * 1296 < 1240 and point[0] * 2304 < 1700 for _, point in calls))
         self.assertEqual(sum(key == "probe_talent_page" for key, _ in calls), 1)
+
+    def test_map_entry_rechecks_fresh_source_and_still_needs_two_reads(self):
+        field = load("chapter-probe-return-field")
+        found, source = probe.recognize_probe_map(field)
+        self.assertFalse(found)
+        self.assertEqual(source["state"], "field")
+        covered = field.copy()
+        covered.paste("black", (190, 155, 300, 250))
+        late = load("chapter-probe-map-after")
+        for frame, reading, fail, success, retry in (
+            (field, (False, source), None, True, True),
+            (field, (False, source), "probe-map-after-retry-1", False, True),
+            (field, (False, source), "probe-map-after-2", False, True),
+            (late, (True, dict(collected=0, limit=3)), None, True, False),
+            (late, (True, dict(collected=1, limit=3)), None, False, False),
+            (covered, (False, source), None, False, False),
+            (field, (False, dict(source, scene="board")), None, False, False),
+            (field, (False, dict(source, texts=[])), None, False, False),
+            (field, (False, dict(source, network_loading=True)), None, False, False),
+            (field, (False, dict(state="unknown")), None, False, False),
+        ):
+            with self.subTest(fail=fail, state=reading[1].get("state"), retry=retry):
+                result, calls, captures = self.run_flow(fail=fail, lost_map=(field, source, frame, reading))
+                self.assertEqual(result[0], success, result)
+                keys = [key for key, _ in calls]
+                self.assertEqual(keys.count("probe_verify_map_recovery"), int(retry))
+                self.assertEqual(keys.count("probe_talent_page"), 1)
+                self.assertEqual("probe_verify_map_back" in keys, success)
+                if success:
+                    self.assertIn("probe-map-after-2", captures)
+                    self.assertEqual(captures[-1], "probe-home-2")
 
     def test_reopened_scrolled_collection_uses_verified_chapter_point(self):
         result, calls, captures = self.run_flow(collection_image=load("chapter-collection-playing-scrolled"))
@@ -185,6 +221,28 @@ class ProbeFlowTests(unittest.TestCase):
 
 
 class ProbeMapRecoveryTests(unittest.TestCase):
+    def test_return_to_field_after_unknown_or_loading_does_not_prove_a_lost_tap(self):
+        image = Image.new("RGB", (2304, 1296))
+        source = dict(state="field", scene="circle", empty_slot=True, texts=[(247, 296, "M", .99)])
+        for state, first, loading in (("unknown", {}, "unknown"), ("field", source, "loading"),
+                                      ("field", source, "restaurant_loading"),
+                                      ("field", dict(source, scene="board"), "unknown")):
+            def wait(hwnd, *, recognize, **kwargs):
+                recognize(image)
+                ok, details = recognize(image)
+                return ok, image, details
+
+            with self.subTest(state=state, loading=loading), patch.object(probe.chapter, "safe_capture_client") as fresh, \
+                    patch.object(probe, "click_ratio_logged") as click, \
+                    patch.object(probe.chapter, "recognize_chapter_page", side_effect=[(state, first), ("field", source)]), \
+                    patch.object(probe.chapter, "classify_state", side_effect=[(loading, {}), ("unknown", {})]):
+                with self.assertRaisesRegex(RuntimeError, "probe-map-1"):
+                    probe.chapter.open_lugo_map(
+                        1, image, source, logger=None, key="probe_map", label="probe-map",
+                        recognize=probe.recognize_probe_map, fields=("collected", "limit"), click=click, wait=wait)
+                fresh.assert_not_called()
+                click.assert_called_once()
+
     def test_lost_back_only_retries_once_on_fresh_same_map(self):
         image = Image.new("RGB", (2304, 1296))
         for source, success, expected_clicks in (((True, {"collected": 0, "limit": 3}), True, 2),

@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from free_gacha import RunLogger, classify_state
+from free_gacha import RunLogger, classify_state, safe_capture_client
 from game_text_recognition import _ocr_engine, recognize_home_labels
 from open_game import find_game_window
 from reward_flow import click_ratio_logged, prepare_actionable_home, wait_for_recognition
@@ -214,6 +214,59 @@ def recognize_chapter_page(image):
         return "unknown", {"error": repr(exc)}
 
 
+def _same_field(source, details):
+    return (details.get("state") == "field" and not details.get("network_loading")
+            and source.get("scene") in {"circle", "board"}
+            and details.get("scene") == source["scene"]
+            and details.get("empty_slot") == source.get("empty_slot"))
+
+
+def _same_map_source(original, source, fresh, details):
+    """A town scene alone does not prove the mini-map is still visible."""
+    if not _same_field(source, details) or not _one(details.get("texts", ()), "M", (225, 275, 270, 315)):
+        return False
+    box = (193, 160, 295, 243)
+    return bool(np.abs(np.asarray(original.crop(box), dtype=float)
+                       - np.asarray(fresh.crop(box), dtype=float)).mean() < 8)
+
+
+def open_lugo_map(hwnd, image, source, *, logger, key, label, recognize, fields, click, wait):
+    """Retry only a lost mini-map tap. A late map is already the first read."""
+    stayed_in_field = True
+
+    def observe(candidate):
+        nonlocal stayed_in_field
+        found, details = recognize(candidate)
+        # Loading, unknowns or another page break evidence of a lost tap,
+        # even if the last poll before timeout shows the town again.
+        if not found and not _same_field(source, details):
+            stayed_in_field = False
+        return found, details
+
+    click(image, (247, 201), key)
+    ok, frame, first = wait(hwnd, logger=logger, label=label + "-1", recognize=observe, timeout=30)
+    if not ok and stayed_in_field and _same_field(source, first):
+        frame = safe_capture_client(hwnd, logger=logger)
+        ok, first = recognize(frame)
+        retry = not ok and _same_map_source(image, source, frame, first)
+        screenshot = logger.save_image(frame, label + "-entry-retry-source.png")
+        logger.event(action="map_entry_check", key=key, arrived=ok, retry=retry,
+                     details=first, screenshot=str(screenshot))
+        if retry:
+            click(frame, (247, 201), key + "_recovery")
+            ok, frame, first = wait(hwnd, logger=logger, label=label + "-retry-1",
+                                    recognize=recognize, timeout=30)
+    if not ok:
+        raise RuntimeError(f"{label}-1 未确认；停止开图")
+    time.sleep(2)
+    ok, frame, second = wait(hwnd, logger=logger, label=label + "-2", recognize=recognize, timeout=30)
+    if not ok:
+        raise RuntimeError(f"{label}-2 未确认；停止且不重试输入")
+    if any(first.get(k) != second.get(k) for k in fields):
+        raise RuntimeError(f"{label} 两帧读数变化")
+    return frame, second
+
+
 def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=None):
     """Known chapter → two map reads → optional one cast → verified home.
 
@@ -262,7 +315,7 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
     def stop(reason):
         raise RuntimeError(reason)
 
-    def wait(expected, label, timeout=30, *, portal_source=False):
+    def page(expected, *, portal_source=False):
         def recognize(candidate):
             state, details = recognize_chapter_page(candidate)
             actionable = (not portal_source or details.get("scene") == "board"
@@ -272,8 +325,11 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
                 loading, _ = classify_state(candidate)
                 details = {**details, "network_loading": loading in {"loading", "restaurant_loading"}}
             return found, {**details, "state": state}
+        return recognize
+
+    def wait(expected, label, timeout=30, *, portal_source=False):
         ok, image, details = wait_for_recognition(
-            hwnd, logger=logger, label=label, recognize=recognize, timeout=timeout)
+            hwnd, logger=logger, label=label, recognize=page(expected, portal_source=portal_source), timeout=timeout)
         if not ok:
             stop(f"{label} 未确认；停止且不重试输入")
         return image, details
@@ -305,10 +361,12 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
             image, details = wait({"chapter_card"}, "chapter-story-card")
         click(image, details["chapter_one_point"], "chapter_one")
         image, details = wait({"field"}, "chapter-arrival", timeout=90)
-        click(image, (247, 201), "chapter_map")
         # Minutes may tick down normally; state, day/hour format and hours must
         # remain stable across both reads before the cooldown skip is accepted.
-        image, details = two({"map_ready", "map_cooldown"}, "chapter-map", ("state", "days", "hours"))
+        image, details = open_lugo_map(
+            hwnd, image, details, logger=logger, key="chapter_map", label="chapter-map",
+            recognize=page({"map_ready", "map_cooldown"}), fields=("state", "days", "hours"),
+            click=click, wait=wait_for_recognition)
         if pending is not None and details["state"] != "map_cooldown":
             stop("未决吸收没有地图冷却证据；保留意图，禁止重放")
         skipped = pending is None and details["state"] == "map_cooldown"
@@ -363,9 +421,11 @@ def run_chapter_absorb(*, dry_run: bool, log_root: Path, state_root=None, now=No
             record["after"] = {key: after[key] for key in ("used", "balance", "cost")}
             record["after_screenshot"] = str(logger.save_image(image, "chapter-absorb-after.png"))
             click(image, (208, 60), "chapter_talent_back")
-            image, _ = wait({"field"}, "chapter-after-talent")
-            click(image, (247, 201), "chapter_result_map")
-            image, _ = two({"map_cooldown"}, "chapter-result", ("state", "days", "hours"))
+            image, details = wait({"field"}, "chapter-after-talent")
+            image, _ = open_lugo_map(
+                hwnd, image, details, logger=logger, key="chapter_result_map", label="chapter-result",
+                recognize=page({"map_cooldown"}), fields=("state", "days", "hours"),
+                click=click, wait=wait_for_recognition)
             record["map_after"] = str(logger.save_image(image, "chapter-map-after.png"))
             click(image, (208, 60), "chapter_result_map_back")
             image, _ = wait({"field"}, "chapter-result-field")
