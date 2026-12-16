@@ -141,7 +141,9 @@ class BatchTests(unittest.TestCase):
                 opening.assert_not_called(); click.assert_not_called()
 
     def test_one_transaction_failures_keep_pending_and_never_fallback(self):
-        for failure in (None, "residual", "reward", "post", "customer", "home", "day", "fee", "prerequisite", "no-work", "exclusive"):
+        for failure in (None, "residual", "reward", "post", "customer", "home", "day", "fee",
+                        "prerequisite", "no-work", "exclusive", "at-bottom", "bottom-incomplete",
+                        "bottom-resource", "bottom-business", "bottom-home"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
                 root = Path(temporary); image = Image.new("RGB", (2304, 1296)); evidence = root / "evidence.png"; image.save(evidence)
                 business = {k: {"status": "empty" if failure == "no-work" else "ready", "title_y": 730, "seconds": 4000} for k in s.ITEMS}
@@ -151,7 +153,8 @@ class BatchTests(unittest.TestCase):
                 if failure == "residual":
                     for item in ("restaurant_income", "fishing_basket"):
                         after_business[item].update(status="ready", seconds=900)
-                if failure == "post": after_business["fishing_basket"].update(status="ready", seconds=4000)
+                if failure in ("post", "bottom-business"):
+                    after_business["fishing_basket"].update(status="ready", seconds=4000)
                 if failure == "customer": after_business["regular_customers"]["status"] = "empty"
                 details = {"resources": ("1,236,063", "0/180", "0/60")}
                 rows = {k: {"action": "完成", "y": 500 + 144 * i}
@@ -159,8 +162,14 @@ class BatchTests(unittest.TestCase):
                 rows.update(counts=[0, 0, 0, 0], tasks={"ready": False, "y": 932})
                 top = image, details, business, str(evidence)
                 bottom = image, details, rows, str(evidence)
-                post = image, details, after_business, str(evidence)
+                top_image = image.copy()
+                post = top_image, details, after_business, str(evidence)
                 samples = [top, top, bottom, bottom, post, post, bottom, bottom]
+                at_bottom = failure == "at-bottom" or (failure or "").startswith("bottom-")
+                if at_bottom:
+                    last_rows = {**rows, "counts": [0, 0, 0, 1]} if failure == "bottom-incomplete" else rows
+                    last_details = {"resources": ("1,236,062", "0/180", "0/60")} if failure == "bottom-resource" else details
+                    samples[4:] = [bottom, (image, last_details, last_rows, str(evidence)), post, post]
                 if failure is None:
                     shifted_business = {k: {**v, "title_y": v["title_y"] - 1} if "title_y" in v else v
                                         for k, v in business.items()}
@@ -168,18 +177,21 @@ class BatchTests(unittest.TestCase):
                                     for k, v in rows.items()}
                     samples[1] = image, details, shifted_business, str(evidence)
                     samples[3] = image, details, shifted_rows, str(evidence)
-                def wait(*args):
+                def wait(hwnd, logger, label, recognize):
                     if failure == "reward": raise RuntimeError("reward missing")
+                    if label == "batch-after":
+                        return image, {"texts": [(430, 1084, "助手工作情况", .99)] if at_bottom else []}
                     return image, {"kinds": 3}
                 stack.enter_context(patch.object(b, "STATE_ROOT", root / "state"))
                 stack.enter_context(patch.object(b, "game_day_key", side_effect=["2026-12-04", "2026-12-04", "2026-12-05"] if failure == "day" else None, return_value="2026-12-04"))
-                for name, value in (("find_game_window", 1), ("_open", (image, details)), ("_sample", None), ("return_from_settlement", (True, "home")), ("_home", None)):
-                    if name == "_sample": stack.enter_context(patch.object(b, name, side_effect=samples))
-                    elif name == "_home":
-                        before = image, (191646, 121903163, 1236063), str(evidence)
-                        after = image, (191646, 121908143, 1236062 if failure == "home" else 1236063), str(evidence)
-                        stack.enter_context(patch.object(b, name, side_effect=[before, after, after]))
-                    else: stack.enter_context(patch.object(b, name, return_value=value))
+                stack.enter_context(patch.object(b, "find_game_window", return_value=1))
+                stack.enter_context(patch.object(b, "_open", return_value=(image, details)))
+                sample = stack.enter_context(patch.object(b, "_sample", side_effect=samples))
+                leave = stack.enter_context(patch.object(b, "return_from_settlement", return_value=(True, "home")))
+                before = image, (191646, 121903163, 1236063), str(evidence)
+                potions = 1236062 if failure in ("home", "bottom-home") else 1236063
+                after = image, (191646, 121908143, potions), str(evidence)
+                stack.enter_context(patch.object(b, "_home", side_effect=[before, after, after]))
                 for name in ("_top", "_bottom"): stack.enter_context(patch.object(b, name))
                 stack.enter_context(patch.object(b, "_no_hunts", side_effect=RuntimeError("hunts not exhausted") if failure == "prerequisite" else None))
                 stack.enter_context(patch.object(b, "verify_footer", side_effect=RuntimeError("unknown fee") if failure == "fee" else None))
@@ -187,15 +199,24 @@ class BatchTests(unittest.TestCase):
                 click = stack.enter_context(patch.object(b, "_click"))
                 if failure == "exclusive": stack.enter_context(patch.object(b, "_write_record", side_effect=FileExistsError("exclusive conflict")))
                 ok, _ = b.run_settlement_batch(dry_run=False, log_root=root / "first")
-                self.assertEqual(ok, failure in (None, "residual", "fee", "prerequisite", "no-work"))
+                completed = failure in (None, "residual", "at-bottom")
+                self.assertEqual(ok, completed or failure in ("fee", "prerequisite", "no-work"))
+                if failure in (None, "at-bottom"):
+                    business_labels = ["batch-business-post-1", "batch-business-post-2"]
+                    claim_labels = ["batch-post-1", "batch-post-2"]
+                    self.assertEqual([call.args[2] for call in sample.call_args_list[4:]],
+                                     claim_labels + business_labels if at_bottom else business_labels + claim_labels)
+                    self.assertIs(leave.call_args.args[1], top_image if at_bottom else image)
+                if failure in ("bottom-incomplete", "bottom-resource", "bottom-business"):
+                    leave.assert_not_called()
                 path = root / "state/2026-12-04/batch.json"
                 if failure in ("fee", "prerequisite", "no-work", "exclusive"):
                     self.assertFalse(path.exists()); click.assert_not_called()
                 else:
                     record = json.loads(path.read_text(encoding="utf-8"))
-                    self.assertEqual(record["status"], "completed" if failure in (None, "residual") else "action_pending")
+                    self.assertEqual(record["status"], "completed" if completed else "action_pending")
                     self.assertEqual([c.args[3] for c in click.call_args_list].count("daily_batch_once"), 0 if failure == "day" else 1)
-                    if failure not in (None, "residual"):
+                    if not completed:
                         click.reset_mock(); self.assertFalse(b.run_settlement_batch(dry_run=False, log_root=root / "retry")[0]); click.assert_not_called()
 
     def test_partial_business_coverage_does_not_skip_other_items(self):

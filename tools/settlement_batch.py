@@ -395,9 +395,7 @@ def _original_fee_post(record):
     return verified[:2]
 
 
-def _account_batch(hwnd, logger, record, path, day):
-    """Only inspect postconditions and navigate; never dispatch a claim here."""
-    balances = record.get("accounting_balances", record["home_balances"])
+def _account_business(hwnd, logger, record, balances):
     _top(hwnd, logger, label="batch-post-top")
     post_business = []
     previous = None
@@ -426,6 +424,10 @@ def _account_batch(hwnd, logger, record, path, day):
                     raise RuntimeError("business accounting frames changed; pending, never replay")
         previous = sample[2]
         post_business.append(sample[3])
+    return sample[0], post_business
+
+
+def _account_claims(hwnd, logger, balances):
     _bottom(hwnd, logger, label="batch-post-list")
     post = []
     for index in (1, 2):
@@ -437,7 +439,20 @@ def _account_batch(hwnd, logger, record, path, day):
         # New task rewards can unlock after settlement. The independent task
         # stage always rechecks; its current hand state is not batch coverage.
         post.append(sample[3])
-    ok, reason = return_from_settlement(hwnd, sample[0], logger=logger)
+    return sample[0], post
+
+
+def _account_batch(hwnd, logger, record, path, day, *, claims_first=False):
+    """Only inspect postconditions and navigate; never dispatch a claim here."""
+    balances = record.get("accounting_balances", record["home_balances"])
+    logger.event(action="batch_accounting_order", claims_first=claims_first)
+    if claims_first:
+        _, post = _account_claims(hwnd, logger, balances)
+        image, post_business = _account_business(hwnd, logger, record, balances)
+    else:
+        _, post_business = _account_business(hwnd, logger, record, balances)
+        image, post = _account_claims(hwnd, logger, balances)
+    ok, reason = return_from_settlement(hwnd, image, logger=logger)
     if not ok:
         raise RuntimeError(reason)
     home = [_home(hwnd, logger, f"batch-home-after-{i}") for i in (1, 2)]
@@ -563,8 +578,12 @@ def run_settlement_batch(*, dry_run, log_root):
         record.update(reward=str(logger.save_image(image, "batch-reward-verified.png").resolve()), reward_kinds=reward["kinds"])
         _write_record(path, record)
         _click(hwnd, image, (900, 1120), "batch_dismiss_reward", logger)
-        _wait(hwnd, logger, "batch-after", _page("daily"))
-        return _account_batch(hwnd, logger, record, path, day)
+        _, after = _wait(hwnd, logger, "batch-after", _page("daily"))
+        # Dismissing the reward can leave us at the bottom. The helper heading
+        # only selects the order. Both sections still need a settled layout
+        # and two fresh samples, including the full locked-helper check.
+        claims_first = "助手工作情况" in _list_anchors(after["texts"])
+        return _account_batch(hwnd, logger, record, path, day, claims_first=claims_first)
     except Exception as exc:
         logger.failure(str(exc))
         return False, str(exc)
