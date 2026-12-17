@@ -63,7 +63,7 @@ class SeasonQuickTests(unittest.TestCase):
                 window.assert_not_called(); click.assert_not_called()
             path = root / "state/2026-12-03.json"; path.parent.mkdir()
             path.write_text(json.dumps(dict(version=1, game_day="2026-12-03", stage=5, status="action_pending")), encoding="utf-8")
-            with patch.object(q, "STATE_ROOT", root / "state"), patch.object(q, "_click") as click:
+            with patch.object(q, "STATE_ROOT", root / "state"), patch.object(q, "game_day_key", return_value="2026-12-03"), patch.object(q, "_click") as click:
                 ok, reason = q.run_season_quick(dry_run=False, log_root=root / "pending")
                 self.assertFalse(ok); self.assertIn("pending", reason); click.assert_not_called()
 
@@ -96,8 +96,12 @@ class SeasonQuickTests(unittest.TestCase):
                         record = json.loads((root / "state/2026-12-04.json").read_text(encoding="utf-8"))
                         self.assertEqual(record["status"], "action_pending" if failure else "completed")
                 if failure not in {None, "reserve"}:
-                    with patch.object(q, "STATE_ROOT", root / "state"), patch.object(q, "_click") as click:
-                        self.assertFalse(q.run_season_quick(dry_run=False, log_root=root / "retry")[0]);click.assert_not_called()
+                    with patch.object(q, "STATE_ROOT", root / "state"), \
+                            patch.object(q, "game_day_key", return_value="2026-12-04"), \
+                            patch.object(q, "find_game_window") as window, patch.object(q, "_click") as click:
+                        self.assertFalse(q.run_season_quick(dry_run=False, log_root=root / "retry")[0])
+                    window.assert_not_called()
+                    click.assert_not_called()
 
     def test_explicit_locked_skips_and_scroll_unknown_prevents_stage_input(self):
         image = Image.new("RGB", (2304, 1296))

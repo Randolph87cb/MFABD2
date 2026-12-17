@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -14,6 +14,7 @@ from chapter_collection import _entries, _one, _crop_text, _write_record, game_d
 from daily_settlement import _click, recognize_business_reward
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
+from receipt_scope import ReceiptBlocked, require_receipt_day
 from reward_flow import prepare_actionable_home, swipe_ratio_logged
 from season_activity import (_enter_season, _menu_target, _wait_for_season_recognition,
                              recognize_season_home, recognize_season_navigation, return_from_season)
@@ -96,23 +97,50 @@ def _wait(hwnd, logger, label, states):
 
 
 def _load(day):
-    current = None
-    for path in STATE_ROOT.glob("*.json"):
+    path = STATE_ROOT / (day + ".json")
+    if path.exists():
         record = json.loads(path.read_text(encoding="utf-8"))
         context = (f"journal={path}; day={record.get('game_day')}; status={record.get('status')}; "
                    f"reserved_at={record.get('reserved_at')}; current_day={day}")
         if record.get("version") != 1 or record.get("game_day") != path.stem or record.get("stage") != 5:
-            raise RuntimeError("invalid season quick record; " + context)
+            raise ReceiptBlocked("invalid season quick record; " + context)
         if record.get("status") != "completed":
-            raise RuntimeError("season quick input pending; read-only accounting required, no replay; " + context)
-        files = [record.get("reward", ""), record.get("home_screenshot", ""), *record.get("post", [])]
-        missing = [p for p in files if not Path(p).is_file()]
+            raise ReceiptBlocked("season quick input pending; read-only accounting required, no replay; " + context)
+        missing = _missing_evidence(record)
         if len(record.get("post", [])) != 2 or missing:
-            raise RuntimeError("season quick evidence missing; never replay; " + context +
+            raise ReceiptBlocked("season quick evidence missing; never replay; " + context +
                                f"; post_count={len(record.get('post', []))}; missing_evidence=" + " | ".join(missing))
+        return record
+    return None
+
+
+def _missing_evidence(record):
+    files = [record.get("reward", ""), record.get("home_screenshot", ""), *record.get("post", [])]
+    return [p for p in files if not Path(p).is_file()]
+
+
+def _prior_unverified(day):
+    for path in sorted(STATE_ROOT.glob("*.json"), reverse=True):
+        require_receipt_day(path.stem, day)
         if path.stem == day:
-            current = record
-    return current
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("version") != 1 or record.get("game_day") != path.stem or record.get("stage") != 5:
+            raise ReceiptBlocked(f"invalid season record: {path}")
+        if (record.get("status") == "completed" and len(record.get("post", [])) == 2
+                and not _missing_evidence(record)):
+            return None
+        return path, record.get("season_end_day")
+    return None
+
+
+def _season_end_day(day, home):
+    badge = home.get("season_countdown", "")
+    match = re.fullmatch(r"D-(\d{1,2}|DAY)", badge)
+    if match:
+        days = 0 if match[1] == "DAY" else int(match[1])
+        return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+    return None
 
 
 def verify_source(first, second):
@@ -188,6 +216,7 @@ def run_season_quick(*, dry_run, log_root):
         day = game_day_key()
         if _load(day):
             return True, "skipped:normal-5 free quick battles already verified today"
+        prior = _prior_unverified(day)
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
@@ -198,8 +227,16 @@ def run_season_quick(*, dry_run, log_root):
         logger.event(action="season_home_check", found=found, details=home)
         if not found:
             raise RuntimeError("season home/balances unverified")
+        season_end = _season_end_day(day, home)
         if dry_run:
             return True, "dry-run normal-5 qualification; no input or journal"
+        distinct_season = False
+        if prior and prior[1] and season_end and prior[1] < day:
+            fresh = safe_capture_client(hwnd, logger=logger)
+            found, current_home = recognize_season_home(fresh, entry=True)
+            if found and current_home.get("balances") == home["balances"]:
+                distinct_season = _season_end_day(day, current_home) == season_end and season_end > day
+                image, home = fresh, current_home
         image, second = _navigate_normal_five(hwnd, image, home, logger)
         if second["state"] == "locked":
             ok, reason = return_from_season(hwnd, image, logger=logger)
@@ -211,6 +248,15 @@ def run_season_quick(*, dry_run, log_root):
             if not ok:
                 raise RuntimeError(reason)
             return True, "skipped:normal-5 daily free AP exhausted; returned home"
+        if prior:
+            path, old_end = prior
+            logger.event(action="season_ap_scope", earlier_journal=str(path), game_day=day,
+                         season_end_day=season_end, distinct_season=distinct_season, current_ap=second["ap"])
+            if not distinct_season and second["ap"] != 5:
+                ok, reason = return_from_season(hwnd, image, logger=logger)
+                if not ok:
+                    raise RuntimeError(reason)
+                raise ReceiptBlocked(f"new full daily free AP not established: {second['ap']}/5; {path}")
         _click(hwnd, image, (1340, 1190), "season_quick_dialog", logger)
         image, options = _wait(hwnd, logger, "season-quick-options", {"dialog"})
         if not options["free_only"]:
@@ -222,9 +268,11 @@ def run_season_quick(*, dry_run, log_root):
         image, first = _wait(hwnd, logger, "season-quick-before-1", {"dialog"})
         image, second = _wait(hwnd, logger, "season-quick-before-2", {"dialog"})
         verify_source(first, second)
+        if prior and not distinct_season and second["ap"] != 5:
+            raise ReceiptBlocked("confirmed fresh daily AP changed before dispatch")
         if game_day_key() != day:
             raise RuntimeError("game day changed; no battle")
-        record = dict(version=1, game_day=day, stage=5, status="action_pending", free_only=True,
+        record = dict(version=1, game_day=day, season_end_day=season_end, stage=5, status="action_pending", free_only=True,
                       ap_before=second["ap"], count=second["count"], ap_cost=second["cost"],
                       currency_before=second["currency"], reserved_at=datetime.now(GAME_ZONE).isoformat(),
                       before=str(logger.save_image(image, "season-quick-source.png").resolve()))

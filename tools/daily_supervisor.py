@@ -257,12 +257,14 @@ def completion_report(project_root: Path) -> dict[str, Any]:
     incomplete = [
         phase_id for phase_id, status in statuses.items() if status not in FINISHED_STATUSES
     ]
+    receipt_blocked = [phase for phase in incomplete if (phases.get(phase) or {}).get("repairable") is False]
     return {
         "complete": not incomplete,
         "game_day": state.get("game_day"),
         "run_status": state.get("status"),
         "statuses": statuses,
         "incomplete": incomplete,
+        "receipt_blocked": receipt_blocked,
         "errors": {phase_id: phases[phase_id].get("error") for phase_id in incomplete
                    if phase_id in phases and phases[phase_id].get("error")},
         "failed_phase": incomplete[0] if incomplete else None,
@@ -432,6 +434,7 @@ def repair_prompt(
 状态文件：{report.get('state_path')}
 未完成阶段：{json.dumps(report.get('incomplete', [report.get('failed_phase')]), ensure_ascii=False)}
 错误：{json.dumps(report.get('errors', {}), ensure_ascii=False)}
+只保留日志、等待原始凭据核账的阶段：{json.dumps(report.get('receipt_blocked', []), ensure_ascii=False)}
 监督日志（按需定向读取，勿整段读取嵌套输出）：{supervisor_log}
 只读参考：{reference_root}
 
@@ -455,6 +458,7 @@ def followup_prompt(
 最新 summary：{summary_path or '无'}
 未完成阶段：{json.dumps(report.get('incomplete', [report.get('failed_phase')]), ensure_ascii=False)}
 错误：{json.dumps(report.get('errors', {}), ensure_ascii=False)}
+只保留日志、等待原始凭据核账的阶段：{json.dumps(report.get('receipt_blocked', []), ensure_ascii=False)}
 监督日志（定向读取）：{supervisor_log}
 先核对上一轮改动实际解决了什么，再检查其余失败的共同原因；不得仅换一个截图特例。
 不得启动游戏、修改状态或参考仓库。完成离线验证后提交并推送本轮相关改动；不提交运行产物。
@@ -709,6 +713,7 @@ def supervise(args: argparse.Namespace) -> int:
     for attempt in range(args.max_repair_rounds + 1):
         maintenance_retries = 0
         while True:
+            attempt_started = time.time()
             latest_result, latest_cleanup = run_automation_attempt(
                 python_path=args.python_path,
                 project_root=project_root,
@@ -763,6 +768,18 @@ def supervise(args: argparse.Namespace) -> int:
             )
             return 0
 
+        blocked = set(latest_report.get("receipt_blocked", ()))
+        repairable = [phase for phase in latest_report.get("incomplete", ()) if phase not in blocked]
+        if blocked and not repairable and latest_cleanup.get("ok") and latest_result.returncode == 2:
+            try:
+                ended = (summary_path is not None and summary_path.stat().st_mtime >= attempt_started
+                         and read_state_file(summary_path).get("reached_end") is True)
+            except (OSError, ValueError):
+                ended = False
+            if ended:
+                logger.event("repair_deferred_receipts", "仅剩需原始凭据核账的阶段，保留失败并停止自动修复",
+                             completion=latest_report, summary=str(summary_path))
+                return 2
         if attempt >= args.max_repair_rounds:
             break
         if thread_id is None:
@@ -781,18 +798,25 @@ def supervise(args: argparse.Namespace) -> int:
             return 2
 
         round_number = attempt + 1
+        repair_report = latest_report
+        if blocked:
+            repair_report = {**latest_report, "incomplete": repairable,
+                             "errors": {key: value for key, value in latest_report.get("errors", {}).items()
+                                        if key not in blocked}}
+            logger.event("repair_excluding_receipts", "本轮修复仅检查可修正阶段，保留凭据失败",
+                         phases=sorted(blocked))
         prompt = (
             repair_prompt(
                 project_root=project_root,
                 reference_root=reference_root,
-                report=latest_report,
+                report=repair_report,
                 summary_path=summary_path,
                 supervisor_log=logger.text_path,
                 round_number=round_number,
             )
             if thread_id is None
             else followup_prompt(
-                report=latest_report,
+                report=repair_report,
                 summary_path=summary_path,
                 supervisor_log=logger.text_path,
                 round_number=round_number,

@@ -191,6 +191,7 @@ def update_phase(
     *,
     now: str | None = None,
     error: str | None = None,
+    repairable: bool = True,
 ) -> dict[str, Any]:
     """Return a copied state with one phase transition applied."""
     if status not in PHASE_STATUSES:
@@ -204,6 +205,7 @@ def update_phase(
         raise ValueError(f"invalid phase state: {phase_id}")
 
     timestamp = now or _timestamp()
+    phase.pop("repairable", None)
     if status == "pending":
         phase.update(_new_phase())
     elif status == "running":
@@ -218,6 +220,8 @@ def update_phase(
         phase["status"] = status
         phase["finished_at"] = timestamp
         phase["error"] = error
+        if status == "failed" and not repairable:
+            phase["repairable"] = False
 
     result["updated_at"] = timestamp
     _refresh_run_status(result)
@@ -314,6 +318,7 @@ class DailyStateStore:
         *,
         now: str | None = None,
         error: str | None = None,
+        repairable: bool = True,
     ) -> dict[str, Any]:
         updated = update_phase(
             self._state,
@@ -321,6 +326,7 @@ class DailyStateStore:
             status,
             now=now,
             error=error,
+            repairable=repairable,
         )
         write_state_atomic(self.path, updated)
         self._state = updated
@@ -341,8 +347,9 @@ class DailyStateStore:
         error: str,
         *,
         now: str | None = None,
+        repairable: bool = True,
     ) -> dict[str, Any]:
-        return self.set_phase(phase_id, "failed", now=now, error=error)
+        return self.set_phase(phase_id, "failed", now=now, error=error, repairable=repairable)
 
     def mark_unavailable(
         self,

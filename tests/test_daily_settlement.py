@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageEnhance
 
@@ -50,8 +50,7 @@ class RecognitionTests(unittest.TestCase):
             state, details = s.recognize_settlement_page(image)
             self.assertEqual(state, "daily")
             self.assertEqual(details["resources"], ("1,243,933", "0/90", "0/120"))
-            with self.assertRaisesRegex(ValueError, "verified top"):
-                s.read_business_item(image, "restaurant_income", details)
+            self.assertEqual(s.read_business_item(image, "restaurant_income", details)["title_y"], 160)
 
             def wait(hwnd, logger, label, recognize):
                 if label == "settlement-restaurant":
@@ -75,6 +74,17 @@ class RecognitionTests(unittest.TestCase):
                 self.assertTrue(ok, reason)
                 click.assert_called_once()
                 self.assertEqual(click.call_args.args[2:4], ((666, 160), "settlement_restaurant_arrow"))
+
+    def test_rice_digits_are_read_apart_from_icon_on_live_retry(self):
+        with Image.open(FIXTURES / "settlement-upright-counters.png") as image:
+            state, details = s.recognize_settlement_page(image)
+            self.assertEqual(state, "daily", details.get("error"))
+            self.assertEqual(details["resources"], ("1,243,933", "0/90", "0/120"))
+            self.assertEqual(s.read_business_item(image, "restaurant_income", details)["seconds"], 3286)
+            self.assertEqual(s.read_business_item(image, "fishing_basket", details)["seconds"], 3286)
+            with patch.object(s, "safe_capture_client", return_value=image), patch.object(s, "_click") as click:
+                s._open(1, MagicMock(), for_restaurant=True)
+                click.assert_not_called()
 
     def test_changed_caps_allow_navigation_and_restaurant_lookup_after_crop_reread(self):
         image = frame("variable-caps")
@@ -152,12 +162,13 @@ class JournalTests(unittest.TestCase):
                                                         ("daily", resources, 879, False)):
             with self.subTest(state=state, row_y=row_y), tempfile.TemporaryDirectory() as temporary, \
                     patch.object(s, "find_game_window", return_value=1), \
-                    patch.object(s, "_open", return_value=(image, {"resources": resources})), \
-                    patch.object(s, "read_business_item", side_effect=[{"title_y": 735}, {"title_y": row_y}]), \
+                    patch.object(s, "_open", return_value=(image, {"resources": resources, "texts": []})), \
+                    patch.object(s, "_restaurant_link", side_effect=[
+                        (image, {"resources": resources}, 735), (image, {"resources": fresh_resources}, row_y)]), \
                     patch.object(s, "_click") as click, \
                     patch.object(s, "_wait", side_effect=[RuntimeError("dropped navigation"), (image, {})]), \
                     patch.object(s, "safe_capture_client", return_value=image), \
-                    patch.object(s, "recognize_settlement_page", return_value=(state, {"resources": fresh_resources})):
+                    patch.object(s, "recognize_settlement_page", return_value=(state, {"resources": fresh_resources, "texts": []})):
                 ok, _ = s.enter_settlement_restaurant(dry_run=False, log_root=Path(temporary))
                 self.assertEqual(ok, expected)
                 self.assertEqual(click.call_count, 2 if expected else 1)
@@ -214,7 +225,7 @@ class JournalTests(unittest.TestCase):
             record.update(status="completed", reward="missing.png", post=["a.png", "b.png"])
             path = root / "corrupt.json"
             path.write_text(json.dumps(record), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "evidence missing"):
+            with self.assertRaisesRegex(s.ReceiptBlocked, "evidence missing"):
                 s._load_record(path, "2026-12-04", "restaurant_income")
 
     def test_same_day_completed_has_no_input_and_dry_run_writes_no_record(self):
@@ -261,7 +272,7 @@ class JournalTests(unittest.TestCase):
                     s._claim_item(1, s.RunLogger(root), "restaurant_income", root / "restaurant_income.json", "2026-12-04")
                 click.assert_not_called()
 
-    def test_previous_day_pending_still_blocks_and_completed_dry_run_never_returns(self):
+    def test_previous_day_pending_is_preserved_and_completed_dry_run_never_returns(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prior = root / "state/2026-12-03/restaurant_income.json"
@@ -269,11 +280,12 @@ class JournalTests(unittest.TestCase):
             prior.write_text(json.dumps({"status": "action_pending"}), encoding="utf-8")
             with patch.object(s, "STATE_ROOT", root / "state"), \
                     patch.object(s, "game_day_key", return_value="2026-12-04"), \
+                    patch.object(s, "find_game_window", return_value=1), \
                     patch.object(s, "_open") as opening:
-                ok, reason = s.run_settlement_business(dry_run=False, log_root=root / "retry")
-                self.assertFalse(ok)
-                self.assertIn("prior", reason)
-                opening.assert_not_called()
+                ok, reason = s.run_settlement_business(dry_run=True, log_root=root / "retry")
+                self.assertTrue(ok, reason)
+                opening.assert_called_once()
+                self.assertEqual(json.loads(prior.read_text(encoding="utf-8"))["status"], "action_pending")
             with patch.object(s, "STATE_ROOT", root / "unused"), \
                     patch.object(s, "_load_record", return_value={"status": "completed"}), \
                     patch.object(s, "find_game_window", return_value=1), \

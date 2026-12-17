@@ -12,8 +12,10 @@ fixed-position ``免费1次`` offer and the fixed-position ``购买`` confirmati
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import time
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +33,8 @@ from home_notifications import detect_home_reward_notification, find_red_exclama
 from open_game import find_game_window
 from activity_targets import read_controls, center as target_center, unique_target, adjacent_toggle
 from adaptive_wait import MAX_NON_DOWNLOAD_WAIT
+from chapter_collection import GAME_ZONE, _write_record, game_day_key
+from receipt_scope import ReceiptBlocked
 from reward_flow import click_ratio_logged as _click_ratio_logged, navigate_from_home, prepare_actionable_home, return_to_home, swipe_ratio_logged
 
 
@@ -74,6 +78,7 @@ ACTIVITY_DETAIL_IDENTITY_REGION = (0.285, 0.245, 0.565, 0.515)
 EXCHANGE_REMAINING_REGION = (0.525, 0.281, 0.135, 0.035)
 # Isolate the complete refresh-resource fraction, away from its currency icon.
 EXCHANGE_REFRESH_COUNT_REGION = (0.705, 0.265, 0.032, 0.050)
+EXCHANGE_STATE_ROOT = Path(__file__).resolve().parents[1] / "state/activity_token_exchange"
 # Current-client calibration: identify this activity from the single-exchange
 # button on the left.  The adjacent batch button dynamically uses the largest
 # available exchange count, so prefer it whenever the fixed top-right balance
@@ -149,13 +154,10 @@ MAX_SCAN_CYCLES = 40
 MAX_ACTION_REPEATS = 10
 MAX_SETTLEMENTS = 6
 MAX_SETTLEMENT_DISMISS_ATTEMPTS = 2
-MAX_TOKEN_EXCHANGE_ATTEMPTS = 2
 MAX_ACTIVITY_SWIPES = 6
 MAX_ACTIVITY_ENTRY_CLICKS = 2
 MAX_ACTIVITY_REENTRIES = 3
 DICE_RUN_SETTLE_SECONDS = 15.0
-EXCHANGE_QUESTION = re.compile(r"是否进行([1-9]\d*)次兑换[？?]")
-EXCHANGE_DIALOG_KEYS = ("token_question", "token_cancel", "token_confirm")
 
 
 CONTROL_GROUPS: dict[str, dict[str, Any]] = {
@@ -166,8 +168,6 @@ CONTROL_GROUPS: dict[str, dict[str, Any]] = {
         "labels": ("兑换", "全部解锁"),
     },
     "token_confirm": {"region": TOKEN_CONFIRM_REGION, "labels": ("确认",)},
-    "token_cancel": {"labels": ("取消",)},
-    "token_question": {"labels": (), "pattern": EXCHANGE_QUESTION},
     "token_refresh": {"labels": ("即刻刷新",)},
     "dice_auto": {"region": DICE_AUTO_REGION, "labels": ("自动进行",)},
     "dice_switch_on": {
@@ -201,8 +201,6 @@ ACTION_CONTROL_GROUPS = {
     "activity_regular_claim_all": "regular_claim", "activity_puzzle_unlock_all": "puzzle_unlock",
     "activity_bingo_unlock_all": "bingo_unlock", "activity_free_roulette": "free_roulette",
     "activity_token_exchange": "token_exchange", "activity_token_exchange_batch": "token_exchange_batch",
-    "activity_token_exchange_1_balance_unreadable": "token_exchange",
-    "activity_token_cancel": "token_cancel",
     "activity_token_confirm": "token_confirm", "activity_clothing_claim_now": "clothing_claim_now",
     "activity_clothing_claim_button": "clothing_button", "activity_clothing_open": "clothing_claim_now",
     "activity_paid_free_open": "paid_free", "activity_paid_free_confirm": "paid_purchase",
@@ -238,14 +236,12 @@ def recognize_activity_controls(image: Image.Image) -> tuple[MatchMap, dict[str,
 
 
 def click_ratio_logged(hwnd, image, point, *, key, logger, **kwargs):
-    """Use current OCR targets and return the actual action label for follow-up checks."""
+    """Action keys never fall back to their legacy planned coordinates."""
     group = ACTION_CONTROL_GROUPS.get(key)
     if group:
         _matches, details = recognize_activity_controls(image)
         entry = unique_target(details.get("anchors", {}), group, image,
                               first=group == "clothing_button")
-        if group in {"token_exchange", "token_exchange_batch"} and _has_dialog_controls(_matches):
-            raise ValueError("exchange controls obscured by dialog")
         if key == "activity_paid_free_confirm" and not paid_confirmation_is_safe(_matches, details):
             raise ValueError("purchase target failed same-frame free-offer gate")
         if key == "activity_paid_free_open" and not paid_free_offer_is_safe(_matches, details):
@@ -258,8 +254,7 @@ def click_ratio_logged(hwnd, image, point, *, key, logger, **kwargs):
                 return
             point = toggle["point"]
         logger.event(action="ocr_action_target", key=key, text=entry["text"], box=entry["box"], point=point)
-    _click_ratio_logged(hwnd, image, point, key=key, logger=logger, **kwargs)
-    return entry["text"] if group else None
+    return _click_ratio_logged(hwnd, image, point, key=key, logger=logger, **kwargs)
 
 
 def classify_activity_from_matches(matches: MatchMap) -> str:
@@ -598,7 +593,7 @@ def _wait_for_image(
     label: str,
     predicate: Callable[[Image.Image], bool],
     timeout: float = STEP_TIMEOUT,
-    dialog_seen: Callable[[], bool] | None = None,
+    extend_loading: bool = True,
 ) -> tuple[bool, Image.Image]:
     started = time.monotonic()
     limit = started + MAX_NON_DOWNLOAD_WAIT
@@ -619,13 +614,7 @@ def _wait_for_image(
         if found:
             return True, image
         now = time.monotonic()
-        # Once the exchange opens, its dark backdrop is not network loading.
-        # Reuse the predicate's observation instead of running OCR again.
-        loading = (not (dialog_seen and dialog_seen())
-                   and classify_state(image)[0] in {"loading", "restaurant_loading"})
-        if loading and dialog_seen is None and _is_activity_page(image)[0]:
-            loading = not _has_dialog_controls(recognize_activity_controls(image)[0])
-        if loading:
+        if extend_loading and classify_state(image)[0] in {"loading", "restaurant_loading"}:
             deadline = min(now + timeout, limit)
         if now >= deadline:
             logger.event(action="wait_timeout", label=label, seconds=round(now - started),
@@ -755,105 +744,6 @@ def _click_then_return(
     return _return_to_activity_index(hwnd, current, logger=logger, dry_run=False)
 
 
-def _has_dialog_controls(matches):
-    return any(matches.get(k) for k in EXCHANGE_DIALOG_KEYS)
-
-
-def _exchange_dialog(image, matches, details):
-    """Identify one exchange question and its own two buttons, even over a dark backdrop."""
-    anchors = details.get("anchors", {})
-    if (any(len(anchors.get(k, [])) != 1 for k in EXCHANGE_DIALOG_KEYS)
-            or matches.get("paid_purchase") or matches.get("paid_free")
-            or matches.get("token_exchange", []).count("兑换") != 1
-            or not _is_activity_page(image)[0]):
-        return None
-    question, cancel, confirm = [anchors[k][0] for k in EXCHANGE_DIALOG_KEYS]
-    count = int(EXCHANGE_QUESTION.fullmatch(question["text"])[1])
-    label = "token_exchange" if count == 1 else "token_exchange_batch"
-    if (question["score"] < .95 or matches.get(label, []).count(f"兑换{count}次") != 1
-            or (count > 1 and len(matches[label]) != 1)):
-        return None
-    q, left, right = [target_center(e, image) for e in (question, cancel, confirm)]
-    if not (left[0] < q[0] < right[0] and q[1] < min(left[1], right[1])
-            and abs(left[1] - right[1]) <= .01):
-        return None
-    return count, left, right
-
-
-def _same_exchange_dialog(previous, current):
-    return (previous is not None and current is not None and previous[0] == current[0]
-            and np.allclose(previous[1:], current[1:], atol=.005, rtol=0))
-
-
-def recover_exchange_dialog(hwnd, image, *, logger):
-    """Only cancel a stable exchange. The caller still has to verify home."""
-    matches, details = recognize_activity_controls(image)
-    if not _has_dialog_controls(matches):
-        return None
-    first = _exchange_dialog(image, matches, details)
-    if first is None:
-        return False, "活动弹窗内容不明，未点击"
-    fresh = safe_capture_client(hwnd, logger=logger)
-    current = _exchange_dialog(fresh, *recognize_activity_controls(fresh))
-    path = logger.save_image(fresh, "exchange-recovery-check.png")
-    logger.event(action="exchange_recovery_check", first=first, current=current, screenshot=str(path))
-    if not _same_exchange_dialog(first, current):
-        return False, "兑换弹窗位置或内容变化，未点击"
-    click_ratio_logged(hwnd, fresh, current[1], key="activity_token_cancel", logger=logger)
-
-    def closed(frame):
-        controls, _ = recognize_activity_controls(frame)
-        return (_is_activity_page(frame)[0] and classify_activity_from_matches(controls) == "token_exchange"
-                and "兑换1次" in controls.get("token_exchange", [])
-                and not _has_dialog_controls(controls))
-
-    ok, _ = _wait_for_image(hwnd, logger=logger, label="exchange-cancelled", predicate=closed)
-    return (True, "兑换已取消") if ok else (False, "未确认返回活动兑换页")
-
-
-def _token_exchange_retry_allowed(
-    before: Image.Image,
-    after: Image.Image,
-    balance: int | None,
-    *,
-    logger: RunLogger,
-) -> bool:
-    matches, details = recognize_activity_controls(after)
-    retry_balance, balance_details = _activity_token_balance(after)
-    same_activity = False
-    if (
-        balance is not None
-        and retry_balance == balance
-        and matches.get("page")
-        and not _has_dialog_controls(matches)
-        and classify_activity_from_matches(matches) == "token_exchange"
-        and matches.get("token_exchange_batch")
-    ):
-        before_texts, _ = _read_texts_at(before, ACTIVITY_DETAIL_IDENTITY_REGION)
-        after_texts, _ = _read_texts_at(after, ACTIVITY_DETAIL_IDENTITY_REGION)
-        # Require the same nonnumeric event identity, not just the shared
-        # exchange controls or an unchanged number elsewhere on the board.
-        def identities(texts: list[str]) -> set[str]:
-            values = set()
-            for text in texts:
-                value = _normalized_activity_identity(text)
-                if sum(character.isalpha() for character in value) >= 4:
-                    values.add(value)
-            return values
-
-        before_identity = identities(before_texts)
-        same_activity = bool(before_identity) and before_identity == identities(after_texts)
-    logger.event(
-        action="token_exchange_retry_check",
-        balance=balance,
-        retry_balance=retry_balance,
-        same_activity=same_activity,
-        details=details,
-        balance_details=balance_details,
-    )
-    return same_activity
-
-
 def _exchange_remaining(image: Image.Image) -> tuple[tuple[int, int] | None, dict[str, Any]]:
     x, y, width, height = EXCHANGE_REMAINING_REGION
     crop = image.crop((round(image.width * x), round(image.height * y),
@@ -874,88 +764,328 @@ def _exchange_remaining(image: Image.Image) -> tuple[tuple[int, int] | None, dic
     return value, {"text": text, "observations": observations, "remaining": value}
 
 
-def _handle_token_exchange(
-    hwnd: int, image: Image.Image, *, logger: RunLogger, dry_run: bool
-) -> tuple[bool, Image.Image, str]:
-    remaining, evidence = _exchange_remaining(image)
-    if remaining is not None and remaining[0] == 0:
-        logger.event(action="exchange_pool_exhausted", details=evidence)
-        return False, image, "deferred:活动兑换池剩余数量为 0，未点击兑换或刷新"
-    balance, details = _activity_token_balance(image)
-    logger.event(action="recognize_exchange_token_balance", balance=balance, details=details)
-    if balance is None:
-        logger.event(
-            action="exchange_balance_fallback",
-            reason="顶部单个数字未识别，仅尝试文字定位的单次兑换按钮",
-        )
-        point = TOKEN_EXCHANGE_POINT
-        key = "activity_token_exchange_1_balance_unreadable"
-    elif balance <= 0:
-        return False, image, "活动代币为 0，未点击兑换"
-    else:
-        point = TOKEN_EXCHANGE_BATCH_POINT
-        key = "activity_token_exchange_batch"
-    current = image
-    for attempt in range(1, MAX_TOKEN_EXCHANGE_ATTEMPTS + 1):
-        source_label = click_ratio_logged(
-            hwnd,
-            current,
-            point,
-            key=key,
-            logger=logger,
-            dry_run=dry_run,
-        )
-        if dry_run:
-            return True, current, "dry-run planned token exchange and confirmation"
-        # Bingo opens the reward overlay directly; other exchanges confirm first.
-        previous = None
-        saw_dialog = False
+def _exchange_dialog(image, matches=None, details=None):
+    if matches is None:
+        matches, details = recognize_activity_controls(image)
+    observations = details.get("observations", [])
+    dialog = [(entry["text"], target_center(entry, image)) for entry in observations
+              if entry["score"] >= .90 and .40 <= target_center(entry, image)[0] <= .60
+              and .40 <= target_center(entry, image)[1] <= .63]
+    titles = [point for text, point in dialog if text == "兑换"]
+    prompts = [(match, point) for text, point in dialog if (match := re.fullmatch(
+        r"是否进行([1-9]\d*)次兑换[？?]", _normalized_ui_text(text)
+    ))]
+    cancels = [point for text, point in dialog if text == "取消"]
+    try:
+        confirmation = unique_target(details.get("anchors", {}), "token_confirm", image)
+    except ValueError:
+        return None
+    point = target_center(confirmation, image)
+    if (not matches.get("page") or matches.get("paid_purchase") or len(titles) != 1
+            or len(prompts) != 1 or len(cancels) != 1):
+        return None
+    count, prompt = prompts[0]
+    cancel = cancels[0]
+    if not (.04 <= prompt[1] - titles[0][1] <= .06 and .06 <= point[1] - prompt[1] <= .08
+            and abs(cancel[1] - point[1]) <= .006 and .075 <= point[0] - cancel[0] <= .10):
+        return None
+    uses = int(count[1])
+    group = "token_exchange" if uses == 1 else "token_exchange_batch"
+    if matches.get(group, []).count(f"兑换{uses}次") != 1:
+        return None
+    return uses, point, cancel
 
-        def arrived(candidate):
-            nonlocal previous, saw_dialog
-            if recognize_reward_overlay_labels(candidate)[0]:
-                return True
-            matches, info = recognize_activity_controls(candidate)
-            if _has_dialog_controls(matches):
-                saw_dialog = True
-            dialog = _exchange_dialog(candidate, matches, info)
-            stable = _same_exchange_dialog(previous, dialog)
-            previous = dialog
-            logger.event(action="exchange_dialog_check", dialog=dialog, stable=stable)
-            return (stable and source_label == f"兑换{dialog[0]}次"
-                    and (dialog[0] == 1 if balance is None else dialog[0] <= balance))
 
-        changed, current = _wait_for_image(
-            hwnd,
-            logger=logger,
-            label=f"activity-token-result-attempt-{attempt}",
-            predicate=arrived,
-            timeout=2 * SETTLEMENT_TIMEOUT,
-            dialog_seen=lambda: saw_dialog,
-        )
-        if changed:
-            break
-        if (
-            saw_dialog or attempt >= MAX_TOKEN_EXCHANGE_ATTEMPTS
-            or not _token_exchange_retry_allowed(image, current, balance, logger=logger)
-        ):
-            return False, current, "token exchange confirmation or reward settlement did not appear before timeout"
-        logger.event(
-            action="retry_click",
-            key=key,
-            attempt=attempt + 1,
-            reason="OCR-confirmed exchange page, buttons, event identity and token balance remained unchanged",
-        )
-    if recognize_reward_overlay_labels(current)[0]:
-        return _return_to_activity_index(hwnd, current, logger=logger, dry_run=False)
-    return _click_then_return(
-        hwnd,
-        current,
-        TOKEN_CONFIRM_POINT,
-        key="activity_token_confirm",
-        logger=logger,
-        dry_run=False,
+def _same_exchange_dialog(previous, current):
+    return (previous is not None and current is not None and previous[0] == current[0]
+            and np.allclose(previous[1:], current[1:], atol=.004, rtol=0))
+
+
+def recover_exchange_dialog(hwnd, image, *, logger):
+    """Cancel a stable activity dialog and independently verify the return to its board."""
+    matches, details = recognize_activity_controls(image)
+    if not matches.get("token_confirm"):
+        return None
+    first = _exchange_dialog(image, matches, details)
+    if first is None:
+        return False, "活动弹窗内容不明，未点击"
+    fresh = safe_capture_client(hwnd, logger=logger)
+    current = _exchange_dialog(fresh)
+    path = logger.save_image(fresh, "exchange-recovery-check.png")
+    logger.event(action="exchange_recovery_check", first=first, current=current, screenshot=str(path))
+    if not _same_exchange_dialog(first, current):
+        return False, "兑换弹窗位置或内容变化，未点击"
+    click_ratio_logged(hwnd, fresh, current[2], key="activity_token_cancel", logger=logger)
+
+    def closed(frame):
+        controls, _ = recognize_activity_controls(frame)
+        return (_is_activity_page(frame)[0] and "兑换1次" in controls.get("token_exchange", [])
+                and not controls.get("token_confirm"))
+
+    ok, _ = _wait_for_image(hwnd, logger=logger, label="exchange-cancelled", predicate=closed,
+                            extend_loading=False)
+    return (True, "兑换已取消") if ok else (False, "未确认返回活动兑换页")
+
+
+def _archive_exchange(path, record):
+    path.rename(path.with_name("completed-" + record["id"] + ".json"))
+
+
+def _pending_exchange():
+    path = EXCHANGE_STATE_ROOT / "pending.json"
+    if not path.exists():
+        return None, None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReceiptBlocked(f"activity token receipt cannot be read: {path}") from exc
+    if not isinstance(record, dict):
+        raise ReceiptBlocked(f"invalid activity token receipt: {path}")
+    if record.get("status") == "completed":
+        if len(record.get("post", [])) == 2 and all(
+                Path(file).is_file() for file in [record["reward"], *record["post"]]):
+            _archive_exchange(path, record)
+            return None, None
+        raise ReceiptBlocked(f"activity token completion evidence missing: {path}")
+    if record.get("status") != "action_pending":
+        raise ReceiptBlocked(f"invalid activity token receipt: {path}")
+    return path, record
+
+
+def _exchange_cost(image, group, *, require_stock):
+    """Read the selected button and its printed token cost on the current board."""
+    matches, details = recognize_activity_controls(image)
+    if (not matches.get("page") or not matches.get("token_exchange") or matches.get("token_confirm")
+            or matches.get("paid_purchase")):
+        return None
+    try:
+        entry = unique_target(details.get("anchors", {}), group, image)
+    except ValueError:
+        return None
+    x, y = target_center(entry, image)
+    price = image.crop((round(image.width * x), round(image.height * (y + .011)),
+                        round(image.width * (x + .051)), round(image.height * (y + .051))))
+    try:
+        _, observations = read_controls(price, {})
+    except ValueError:
+        return None
+    costs = [int(entry["text"]) for entry in observations
+             if entry["score"] >= .95 and re.fullmatch(r"[1-9][0-9]*", entry["text"])]
+    balance, balance_details = _activity_token_balance(image)
+    remaining, _ = _exchange_remaining(image)
+    if (len(costs) != 1 or balance is None or balance_details.get("parsed_values") != [balance]
+            or costs[0] > balance):
+        return None
+    if entry["text"] != "全部解锁":
+        if entry["text"] != f"兑换{costs[0]}次" or (require_stock and remaining is None):
+            return None
+        if remaining is not None and costs[0] > remaining[0]:
+            return None
+    return costs[0], balance, remaining, (x, y)
+
+
+def _same_exchange_board(before, after):
+    """Compare only the event artwork, away from counters, controls and rewards."""
+    def artwork(frame):
+        box = tuple(round(ratio * size) for ratio, size in zip(
+            (.315, .306, .485, .544), (*frame.size, *frame.size)))
+        crop = frame.convert("RGB").crop(box).resize((192, 144), Image.Resampling.BILINEAR)
+        return np.asarray(crop, dtype=np.float32)
+
+    return float(np.abs(artwork(before) - artwork(after)).mean()) <= 8
+
+
+def _exchange_end_day(image, day):
+    texts, _ = _read_texts_at(image, (.285, .45, .22, .23))
+    countdowns = [match for text in texts if (match := re.fullmatch(
+        r"活动还剩([1-9]\d?)天", _normalized_ui_text(text)
+    ))]
+    if len(countdowns) == 1:
+        return (date.fromisoformat(day) + timedelta(days=int(countdowns[0][1]))).isoformat()
+    return None
+
+
+def _exchange_scope_expired(hwnd, image, record, logger):
+    old_end = record.get("event_end_day")
+    day = game_day_key()
+    if not old_end or day <= (date.fromisoformat(old_end) + timedelta(days=1)).isoformat():
+        return False
+    new_end = _exchange_end_day(image, day)
+    if not new_end or not record.get("before") or not Path(record["before"]).is_file():
+        return False
+    fresh = safe_capture_client(hwnd, logger=logger)
+    if not _same_exchange_board(image, fresh) or _exchange_end_day(fresh, day) != new_end:
+        return False
+    with Image.open(record["before"]) as original:
+        return not _same_exchange_board(original, image)
+
+
+def _archive_expired_exchange(hwnd, image, path, record, logger):
+    if not _exchange_scope_expired(hwnd, image, record, logger):
+        return False
+    archive = path.with_name("unresolved-" + record["id"] + ".json")
+    path.rename(archive)
+    logger.event(action="activity_exchange_period_expired", historical_receipt=str(archive))
+    return True
+
+
+def _account_exchange(hwnd, frame, path, record, logger):
+    """Close a proven token dispatch using its original reward and two balance frames."""
+    source = record.get("before")
+    reward = record.get("reward")
+    if not source or not reward or not Path(source).is_file() or not Path(reward).is_file():
+        return False, frame, str(ReceiptBlocked(f"活动兑换缺少原始来源或奖励，保留未决：{path}"))
+    with Image.open(reward) as original:
+        if not recognize_reward_overlay_labels(original)[0]:
+            return False, frame, "活动兑换原奖励识别未通过，保留未决"
+    observed = []
+    with Image.open(source) as original:
+        for index, sample in enumerate((frame, safe_capture_client(hwnd, logger=logger)), 1):
+            capture = str(logger.save_image(sample, f"exchange-post-{record['id']}-{index}-{time.time_ns()}.png").resolve())
+            matches, _ = recognize_activity_controls(sample)
+            balance, details = _activity_token_balance(sample)
+            observed.append(capture)
+            record["post_observations"] = observed
+            _write_record(path, record)
+            if (not matches.get("page") or not matches.get("token_exchange") or matches.get("token_confirm")
+                    or not _same_exchange_board(original, sample) or details.get("parsed_values") != [balance]
+                    or balance != record["balance"] - record["count"]):
+                return False, sample, "活动兑换同一活动和准确扣减未核实，保留未决"
+    record.update(status="completed", post=observed)
+    _write_record(path, record)
+    _archive_exchange(path, record)
+    return True, sample, "活动兑换奖励及两帧准确扣减已核实"
+
+
+def _accept_exchange_reward(hwnd, frame, path, record, logger):
+    record["reward"] = str(logger.save_image(frame, "exchange-reward-" + record["id"] + ".png").resolve())
+    _write_record(path, record)
+    ok, frame, reason = _return_to_activity_index(hwnd, frame, logger=logger, dry_run=False)
+    if not ok:
+        return False, frame, reason
+    return _account_exchange(hwnd, frame, path, record, logger)
+
+
+def _confirm_token_exchange(hwnd, path, record, logger):
+    previous = None
+    dialog = None
+    count, balance = record["count"], record["balance"]
+
+    def settled(frame):
+        nonlocal previous, dialog
+        current = _exchange_dialog(frame)
+        reading = _activity_token_balance(frame) if current and current[0] == count else (None, {})
+        same = _same_exchange_dialog(previous, current)
+        previous = current if reading[0] == balance and reading[1].get("parsed_values") == [balance] else None
+        if same and previous is not None:
+            dialog = current
+            return True
+        return False
+
+    ready, frame = _wait_for_image(hwnd, logger=logger, label="activity-token-dialog-stable",
+                                  predicate=settled, extend_loading=False)
+    if not ready:
+        return False, frame, str(ReceiptBlocked(f"活动兑换确认未稳定，保留原输入的未决记录：{path}"))
+    record["dialog"] = str(logger.save_image(frame, "exchange-dialog-" + record["id"] + ".png").resolve())
+    _write_record(path, record)
+    if game_day_key() != record["game_day"]:
+        return False, frame, str(ReceiptBlocked(f"game day changed after activity reservation: {path}"))
+    click_ratio_logged(hwnd, frame, dialog[1], key="activity_token_confirm", logger=logger)
+    rewarded, frame = _wait_for_image(
+        hwnd, logger=logger, label="activity_token_confirm-effect",
+        predicate=lambda candidate: recognize_reward_overlay_labels(candidate)[0],
+        timeout=SETTLEMENT_TIMEOUT, extend_loading=False,
     )
+    if not rewarded:
+        frame = safe_capture_client(hwnd, logger=logger)
+        if not recognize_reward_overlay_labels(frame)[0]:
+            unchanged = _exchange_dialog(frame)
+            if _same_exchange_dialog(dialog, unchanged) and _activity_token_balance(frame)[0] == balance:
+                recovery = recover_exchange_dialog(hwnd, frame, logger=logger)
+                if recovery and recovery[0]:
+                    frame = safe_capture_client(hwnd, logger=logger)
+            return False, frame, str(ReceiptBlocked(f"活动兑换未核实奖励，保留未决并禁止再次确认：{path}"))
+    return _accept_exchange_reward(hwnd, frame, path, record, logger)
+
+
+def _hold_legacy_exchange(image, logger):
+    # The 21:44:54 confirmation on 17 December predates the durable journal.
+    # The original wait timed out at 603 seconds. Keep this board unresolved.
+    evidence = Path(__file__).resolve().parents[1] / "tests/fixtures/recognition"
+    source = evidence / "activity-exchange-available.png"
+    if not source.is_file():
+        return None
+    with Image.open(source) as original:
+        if not _same_exchange_board(original, image):
+            return None
+    path = EXCHANGE_STATE_ROOT / "pending.json"
+    record = {"status": "action_pending", "id": "2026-12-17T214454-legacy",
+              "game_day": "2026-12-17", "event_end_day": "2026-12-30", "count": 95, "balance": 595,
+              "before": str(source), "dialog": str(evidence / "activity-exchange-confirmation.png"),
+              "original_run": "logs/daily/2026-12-17/214051/11-activity-rewards/events.jsonl"}
+    _write_record(path, record, reserve=True)
+    logger.event(action="activity_legacy_exchange_unresolved", receipt=str(path), record=record)
+    return str(ReceiptBlocked(f"12 月 17 日活动兑换缺少原始奖励，保留未决：{path}"))
+
+
+def _handle_token_exchange(hwnd, image, *, logger, dry_run):
+    if not dry_run:
+        try:
+            pending, record = _pending_exchange()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return False, image, str(ReceiptBlocked(f"活动兑换账本无法读取：{exc}"))
+        if pending and not _archive_expired_exchange(hwnd, image, pending, record, logger):
+            return _account_exchange(hwnd, image, pending, record, logger)
+    remaining, details = _exchange_remaining(image)
+    if remaining is not None and remaining[0] == 0:
+        logger.event(action="exchange_pool_exhausted", details=details)
+        return False, image, "deferred:活动兑换池剩余数量为 0，未点击兑换或刷新"
+    if not dry_run:
+        legacy = _hold_legacy_exchange(image, logger)
+        if legacy:
+            return False, image, legacy
+    balance, _ = _activity_token_balance(image)
+    if balance is None or balance <= 0:
+        return False, image, "活动代币余额无法证实大于零，未点击兑换"
+    batch = balance > 1
+    group = "token_exchange_batch" if batch else "token_exchange"
+    key = "activity_token_exchange_batch" if batch else "activity_token_exchange"
+    offer = _exchange_cost(image, group, require_stock=True)
+    if offer is None:
+        return False, image, "活动兑换来源按钮、代币费用或库存未验证"
+    if dry_run:
+        click_ratio_logged(hwnd, image, offer[3], key=key, logger=logger, dry_run=True)
+        return True, image, "dry-run planned token exchange; no journal"
+    fresh = safe_capture_client(hwnd, logger=logger)
+    second = _exchange_cost(fresh, group, require_stock=True)
+    if (second is None or second[:3] != offer[:3] or not _same_exchange_board(image, fresh)
+            or any(abs(a - b) > .004 for a, b in zip(offer[3], second[3]))):
+        return False, fresh, "活动兑换来源两帧变化，未点击兑换"
+    now = datetime.now(GAME_ZONE)
+    identifier = now.strftime("%Y-%m-%dT%H%M%S-%f")
+    path = EXCHANGE_STATE_ROOT / "pending.json"
+    end_day = _exchange_end_day(image, game_day_key(now))
+    if end_day != _exchange_end_day(fresh, game_day_key(now)):
+        end_day = None
+    record = {"status": "action_pending", "id": identifier, "game_day": game_day_key(now),
+              "event_end_day": end_day,
+              "count": second[0], "balance": second[1],
+              "before": str(logger.save_image(fresh, "exchange-board-before-" + identifier + ".png").resolve())}
+    _write_record(path, record, reserve=True)
+    if game_day_key() != record["game_day"]:
+        return False, fresh, str(ReceiptBlocked(f"game day changed after activity reservation: {path}"))
+    click_ratio_logged(hwnd, fresh, second[3], key=key, logger=logger)
+    changed, frame = _wait_for_image(
+        hwnd, logger=logger, label="activity-token-result",
+        predicate=lambda candidate: (recognize_reward_overlay_labels(candidate)[0]
+                                     or bool(recognize_activity_controls(candidate)[0].get("token_confirm"))),
+        extend_loading=False,
+    )
+    if not changed:
+        return False, frame, str(ReceiptBlocked(f"活动兑换首击未得到结算或确认，保留未决：{path}"))
+    if recognize_reward_overlay_labels(frame)[0]:
+        return _accept_exchange_reward(hwnd, frame, path, record, logger)
+    return _confirm_token_exchange(hwnd, path, record, logger)
 
 
 def _verify_inactive_exchange(hwnd, image, *, logger):
@@ -1515,7 +1645,10 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             details=notification_details,
         )
         if not has_notification:
-            return True, "skipped: home activity icon has no red exclamation"
+            pending, _ = _pending_exchange() if not dry_run else (None, None)
+            if not pending:
+                return True, "skipped: home activity icon has no red exclamation"
+            logger.event(action="activity_open_for_readonly_accounting", receipt=str(pending))
 
         opened, image, entry_details = navigate_from_home(
             hwnd, image, HOME_ACTIVITY_POINT, key="home_activity",
@@ -1587,6 +1720,14 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 kind, hwnd, image, logger=logger, dry_run=False
             )
             if not ok:
+                if kind == "token_exchange" and reason.startswith(ReceiptBlocked.prefix):
+                    visible, _ = recognize_activity_kind(image)
+                    matches, _ = recognize_activity_controls(image)
+                    if visible == "token_exchange" and not matches.get("token_confirm"):
+                        logger.failure(reason)
+                        deferred.append(reason)
+                        deferred_cards.append((float(badges[0]["center"][1]), image.copy(), False))
+                        continue
                 if kind == "token_exchange" and reason.startswith("deferred:"):
                     verified, image = _verify_inactive_exchange(hwnd, image, logger=logger)
                     if verified:
@@ -1619,12 +1760,30 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             details=end_details,
         )
         if at_end:
+            pending, record = _pending_exchange()
+            if pending:
+                pending_reason = str(ReceiptBlocked(f"活动扫描已结束，仍缺兑换核账凭据：{pending}"))
+                controls, _ = recognize_activity_controls(image)
+                if (controls.get("page") and controls.get("token_exchange") and not controls.get("token_confirm")):
+                    if _archive_expired_exchange(hwnd, image, pending, record, logger):
+                        pending = None
+                    elif record.get("reward") and record.get("before") and Path(record["before"]).is_file():
+                        with Image.open(record["before"]) as original:
+                            same_board = _same_exchange_board(original, image)
+                        if same_board:
+                            verified, image, pending_reason = _account_exchange(hwnd, image, pending, record, logger)
+                            if verified:
+                                pending = None
+                if pending:
+                    deferred.append(pending_reason)
             if deferred:
                 # Check independent activities first, then preserve the original
                 # unresolved pool and its badge; navigation is not completion.
                 returned, home_reason = return_to_home(
                     hwnd, logger=logger, recognize_source=_is_activity_page, source_name="活动页面")
                 reason = "; ".join(dict.fromkeys(deferred)) + f"；其他活动已扫描；{home_reason}"
+                if not returned or any(not item.startswith(ReceiptBlocked.prefix) for item in deferred):
+                    reason = "活动扫描或返回未核实：" + reason
                 logger.event(action="activity_deferred_scan_finished", returned_home=returned, reason=reason)
                 logger.failure(reason)
                 return False, reason
@@ -1780,7 +1939,7 @@ def run_activity_rewards(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     try:
         return _run_activity_rewards_impl(dry_run=dry_run, log_root=log_root)
     except Exception as exc:  # noqa: BLE001 - keep the game open and preserve diagnostics.
-        reason = f"activity rewards failed: {exc!r}"
+        reason = str(exc) if isinstance(exc, ReceiptBlocked) else f"activity rewards failed: {exc!r}"
         RunLogger(log_root, annotate_clicks=True).failure(reason)
         return False, reason
 
@@ -1790,7 +1949,12 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--log-root", type=Path, required=True)
     args = parser.parse_args()
-    ok, reason = run_activity_rewards(dry_run=args.dry_run, log_root=args.log_root)
+    from daily_automation import DailyRunError, SingleInstance
+    try:
+        with SingleInstance():
+            ok, reason = run_activity_rewards(dry_run=args.dry_run, log_root=args.log_root)
+    except DailyRunError as exc:
+        ok, reason = False, str(exc)
     print(f"success={ok}")
     print(f"reason={reason}")
     if not ok:

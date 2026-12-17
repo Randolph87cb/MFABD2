@@ -27,6 +27,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 from enter_game import TOUCH_CLICK, recognize_entry_state  # noqa: E402
 from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT  # noqa: E402
+from receipt_scope import ReceiptBlocked  # noqa: E402
 from free_gacha import (  # noqa: E402
     CLICK_POINTS,
     MAX_OVERLAY_DISMISSALS,
@@ -175,6 +176,9 @@ MASTER_STATUS_NAMES = {
 class DailyRunError(RuntimeError):
     """A fatal daily-flow error that has already been described for the log."""
 
+    def __init__(self, reason, *, repairable=True):
+        super().__init__(reason)
+        self.repairable = repairable
 
 class SingleInstance:
     """Prevent concurrent scheduled and manually forced runs."""
@@ -1361,7 +1365,8 @@ def _require_phase(
             technical_reason=reason,
             log_root=str(log_root),
         )
-        raise DailyRunError(f"{stage_name}执行异常：{reason}；已保留现场") from exc
+        raise DailyRunError(f"{stage_name}执行异常：{reason}；已保留现场",
+                            repairable=not isinstance(exc, ReceiptBlocked)) from exc
     if not ok:
         stage_name = MASTER_STAGE_NAMES.get(stage, stage)
         master.event(
@@ -1371,7 +1376,8 @@ def _require_phase(
             technical_reason=reason,
             log_root=str(log_root),
         )
-        raise DailyRunError(f"{stage_name}执行失败：{reason}；已保留现场")
+        raise DailyRunError(f"{stage_name}执行失败：{reason}；已保留现场",
+                            repairable=not reason.startswith(ReceiptBlocked.prefix))
     if reason.startswith("skipped:"):
         master.event(
             stage,
@@ -1525,12 +1531,25 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
             lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
             log_root=log_root / "01-return-home",
         )
-        first_reason = _require_phase(
-            master,
-            "season_normal_free_quick",
-            lambda *, log_root: run_season_quick(dry_run=False, log_root=log_root),
-            log_root=log_root / "02-normal-free-quick",
-        )
+        try:
+            first_reason = _require_phase(
+                master, "season_normal_free_quick",
+                lambda *, log_root: run_season_quick(dry_run=False, log_root=log_root),
+                log_root=log_root / "02-normal-free-quick",
+            )
+        except DailyRunError as exc:
+            if exc.repairable:
+                raise
+            try:
+                _require_phase(master, "prepare_home",
+                               lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
+                               log_root=log_root / "03-recover-before-mamono")
+                _require_phase(master, "mamono_preparation_recheck",
+                               lambda *, log_root: run_mamono_preparation_recheck(dry_run=False, log_root=log_root),
+                               log_root=log_root / "03-mamono-preparation")
+            except DailyRunError as later:
+                raise DailyRunError(f"{exc}；{later}", repairable=later.repairable) from later
+            raise
         second_reason = _require_phase(
             master,
             "mamono_preparation_recheck",
@@ -1606,7 +1625,7 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
                                    lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
                                    log_root=log_root / f"{directory}-recovery")
                 except DailyRunError as exc:
-                    failures.append(str(exc))
+                    failures.append(exc)
                     break
             try:
                 reasons.append(_require_phase(
@@ -1616,10 +1635,10 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
                 ))
                 needs_recovery = False
             except DailyRunError as exc:
-                failures.append(str(exc))
+                failures.append(exc)
                 needs_recovery = True
         if failures:
-            raise DailyRunError("；".join(failures))
+            raise DailyRunError("；".join(map(str, failures)), repairable=any(error.repairable for error in failures))
         return "；".join(reasons)
     reward_operations = {
         "task_rewards": ("task_rewards", run_task_rewards),
@@ -1769,7 +1788,7 @@ def run_daily(
             except MaintenanceDeferred:
                 raise
             except Exception as exc:
-                store.mark_failed(phase_id, str(exc))
+                store.mark_failed(phase_id, str(exc), repairable=getattr(exc, "repairable", True))
                 failures[phase_id] = str(exc)
                 stops_run = phase_id == "start" or force_phase is not None
                 message = ("阶段失败已记录，当前运行停止并保留现场" if stops_run
@@ -1792,6 +1811,7 @@ def run_daily(
         if failures:
             master.event("daily", "error", "后续可恢复阶段已执行，仍有失败项待修复", failures=failures)
             master.summary(result="failed", reason="；".join(failures.values()), failures=failures,
+                           reached_end=True,
                            started_at=started.isoformat(timespec="seconds"),
                            completed_at=datetime.now().isoformat(timespec="seconds"),
                            completed_phases=completed_phases, run_root=str(run_root), state=store.state)
@@ -1819,7 +1839,7 @@ def run_daily(
     except Exception as exc:  # noqa: BLE001 - fatal errors must be persisted.
         reason = str(exc)
         if active_phase is not None:
-            store.mark_failed(active_phase, reason)
+            store.mark_failed(active_phase, reason, repairable=getattr(exc, "repairable", True))
         master.event("daily", "error", f"任务停止，详细原因：{reason}", traceback=traceback.format_exc())
         master.summary(
             result="failed",

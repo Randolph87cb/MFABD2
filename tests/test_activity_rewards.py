@@ -393,253 +393,73 @@ class ActivitySettlementTests(unittest.TestCase):
         click.assert_not_called()
         wait.assert_not_called()
 
-    def test_bingo_unchanged_exchange_retries_once_then_closes_settlement(self) -> None:
+    def test_bingo_direct_exchange_has_verified_cost_and_never_retries(self) -> None:
         fixture = Path(__file__).parent / "fixtures/recognition/activity-bingo-exchange-unchanged-2304x1296.png"
-        with Image.open(fixture) as source:
+        with Image.open(fixture) as source, tempfile.TemporaryDirectory() as temporary:
             image = source.convert("RGB")
-        unchanged = image.copy()
-        reward = Image.new("RGB", image.size)
-        logger = MagicMock()
-        with (
-            patch("activity_rewards.click_ratio_logged") as click,
-            patch("activity_rewards.safe_capture_client", side_effect=AssertionError("offline test")),
-            patch("activity_rewards._wait_for_image", side_effect=[(False, unchanged), (True, reward)]),
-            patch("activity_rewards.recognize_reward_overlay_labels", return_value=(True, {})),
-            patch(
-                "activity_rewards._return_to_activity_index",
-                return_value=(True, unchanged, "closed direct settlement"),
-            ) as return_index,
-            patch("activity_rewards._click_then_return") as confirm,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=logger, dry_run=False,
-            )
-
-        self.assertTrue(ok, reason)
-        self.assertEqual(click.call_count, 2)
-        self.assertIs(click.call_args_list[1].args[1], unchanged)
-        self.assertEqual(click.call_args_list[1].args[2], activity_rewards.TOKEN_EXCHANGE_BATCH_POINT)
-        confirm.assert_not_called()
-        return_index.assert_called_once_with(123, reward, logger=logger, dry_run=False)
-
-    def test_exchange_retry_requires_same_page_button_balance_and_event(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        controls = {
-            "page": ["活动"],
-            "token_exchange": ["兑换"],
-            "token_exchange_batch": ["全部解锁"],
-        }
-        cases = [
-            ("same", controls, 15, 15, ["NIGHT", "BINGO"], ["NIGHT", "BINGO"], True),
-            ("spent", controls, 15, 0, ["BINGO"], ["BINGO"], False),
-            ("unreadable_before", controls, None, 15, ["BINGO"], ["BINGO"], False),
-            ("unreadable_after", controls, 15, None, ["BINGO"], ["BINGO"], False),
-            ("different_event", controls, 15, 15, ["BINGO"], ["Harvest Moon"], False),
-            ("numeric_only", controls, 15, 15, ["1000", "活动"], ["1000", "活动"], False),
-            ("missing_identity", controls, 15, 15, [], [], False),
-            ("paid_dialog", {**controls, "paid_purchase": ["购买"]},
-             15, 15, ["BINGO"], ["BINGO"], False),
-        ]
-        for missing in controls:
-            cases.append((missing, {k: v for k, v in controls.items() if k != missing},
-                          15, 15, ["BINGO"], ["BINGO"], False))
-        for name, matches, balance, remaining, before, after, expected in cases:
+            root = Path(temporary)
+            logger = activity_rewards.RunLogger(root / "log")
+            offer = activity_rewards._exchange_cost(image, "token_exchange_batch", require_stock=True)
+            self.assertEqual(offer[:2], (15, 15))
             with (
-                self.subTest(name=name),
-                patch("activity_rewards.recognize_activity_controls", return_value=(matches, {})),
-                patch("activity_rewards._activity_token_balance", return_value=(remaining, {})),
-                patch("activity_rewards._read_texts_at", side_effect=[(before, {}), (after, {})]),
+                patch.object(activity_rewards, "EXCHANGE_STATE_ROOT", root / "state"),
+                patch.object(activity_rewards, "safe_capture_client", return_value=image),
+                patch.object(activity_rewards, "_wait_for_image", return_value=(False, image)),
+                patch.object(activity_rewards, "click_ratio_logged") as click,
             ):
-                self.assertEqual(activity_rewards._token_exchange_retry_allowed(
-                    image, image, balance, logger=MagicMock(),
-                ), expected)
+                ok, _, reason = activity_rewards._handle_token_exchange(123, image, logger=logger, dry_run=False)
+                self.assertFalse(ok, reason)
+                self.assertTrue(reason.startswith(activity_rewards.ReceiptBlocked.prefix))
+                self.assertFalse(activity_rewards._handle_token_exchange(123, image, logger=logger, dry_run=False)[0])
+                click.assert_called_once()
 
-    def test_exchange_second_ineffective_click_still_fails(self) -> None:
+    def test_conflicting_source_price_and_unknown_balance_send_no_input(self) -> None:
         image = Image.new("RGB", (1280, 720))
-        with (
-            patch("activity_rewards._activity_token_balance", return_value=(15, {})),
-            patch("activity_rewards.click_ratio_logged") as click,
-            patch("activity_rewards._wait_for_image", return_value=(False, image)),
-            patch("activity_rewards._token_exchange_retry_allowed", return_value=True) as retry,
-            patch("activity_rewards._return_to_activity_index") as return_index,
-            patch("activity_rewards._click_then_return") as confirm,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=MagicMock(), dry_run=False,
-            )
-        self.assertFalse(ok)
-        self.assertIn("timeout", reason)
-        self.assertEqual(click.call_count, 2)
-        retry.assert_called_once()
-        return_index.assert_not_called()
-        confirm.assert_not_called()
+        for balance, readings in ((None, []), (0, []), (15, [(10, 15, (100, 195), (.4, .7)),
+                                                         (11, 15, (100, 195), (.4, .7))])):
+            with (
+                self.subTest(balance=balance),
+                patch.object(activity_rewards, "_pending_exchange", return_value=(None, None)),
+                patch.object(activity_rewards, "_exchange_remaining", return_value=((100, 195), {})),
+                patch.object(activity_rewards, "_activity_token_balance", return_value=(balance, {})),
+                patch.object(activity_rewards, "_exchange_cost", side_effect=readings),
+                patch.object(activity_rewards, "safe_capture_client", return_value=image),
+                patch.object(activity_rewards, "click_ratio_logged") as click,
+            ):
+                self.assertFalse(activity_rewards._handle_token_exchange(123, image, logger=MagicMock(), dry_run=False)[0])
+                click.assert_not_called()
 
-    def test_exchange_changed_balance_does_not_replay_input(self) -> None:
+    def test_direct_reward_and_dialog_share_the_original_reservation(self) -> None:
         image = Image.new("RGB", (1280, 720))
-        with (
-            patch("activity_rewards._activity_token_balance", side_effect=[(15, {}), (0, {})]),
-            patch("activity_rewards.recognize_activity_controls", return_value=({
-                "page": ["活动"], "token_exchange": ["兑换"],
-                "token_exchange_batch": ["全部解锁"],
-            }, {})),
-            patch("activity_rewards.click_ratio_logged") as click,
-            patch("activity_rewards._wait_for_image", return_value=(False, image)),
-            patch("activity_rewards._return_to_activity_index") as return_index,
-            patch("activity_rewards._click_then_return") as confirm,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=MagicMock(), dry_run=False,
-            )
-        self.assertFalse(ok)
-        self.assertIn("timeout", reason)
-        click.assert_called_once()
-        return_index.assert_not_called()
-        confirm.assert_not_called()
-
-    def test_exchange_uses_dynamic_batch_when_balance_is_readable(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        cases = (
-            (610, activity_rewards.TOKEN_EXCHANGE_BATCH_POINT, "activity_token_exchange_batch"),
-            (60, activity_rewards.TOKEN_EXCHANGE_BATCH_POINT, "activity_token_exchange_batch"),
-            (10, activity_rewards.TOKEN_EXCHANGE_BATCH_POINT, "activity_token_exchange_batch"),
-            (1, activity_rewards.TOKEN_EXCHANGE_BATCH_POINT, "activity_token_exchange_batch"),
-            (None, activity_rewards.TOKEN_EXCHANGE_POINT, "balance_unreadable"),
-        )
-        for balance, expected_point, expected_key in cases:
-            with self.subTest(balance=balance):
+        for reward in (False, True):
+            with self.subTest(reward=reward), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                logger = activity_rewards.RunLogger(root / "log")
                 with (
-                    patch(
-                        "activity_rewards._activity_token_balance",
-                        return_value=(balance, {"available": True}),
-                    ),
-                    patch("activity_rewards.click_ratio_logged") as click,
-                    patch("activity_rewards._wait_for_image", return_value=(True, image)),
-                    patch("activity_rewards.recognize_reward_overlay_labels", return_value=(False, {})),
-                    patch(
-                        "activity_rewards._click_then_return",
-                        return_value=(True, image, "done"),
-                    ) as confirm,
+                    patch.object(activity_rewards, "EXCHANGE_STATE_ROOT", root / "state"),
+                    patch.object(activity_rewards, "_exchange_remaining", return_value=((100, 195), {})),
+                    patch.object(activity_rewards, "_activity_token_balance", return_value=(10, {})),
+                    patch.object(activity_rewards, "_exchange_cost", return_value=(10, 10, (100, 195), (.46, .69))),
+                    patch.object(activity_rewards, "_exchange_end_day", return_value=None),
+                    patch.object(activity_rewards, "safe_capture_client", return_value=image),
+                    patch.object(activity_rewards, "_wait_for_image", return_value=(True, image)),
+                    patch.object(activity_rewards, "recognize_reward_overlay_labels", return_value=(reward, {})),
+                    patch.object(activity_rewards, "click_ratio_logged") as click,
+                    patch.object(activity_rewards, "_confirm_token_exchange", return_value=(True, image, "confirmed")) as confirm,
+                    patch.object(activity_rewards, "_accept_exchange_reward", return_value=(True, image, "reward")) as direct,
                 ):
-                    ok, _image, _reason = activity_rewards._handle_token_exchange(
-                        123, image, logger=MagicMock(), dry_run=False
-                    )
-
-                self.assertTrue(ok)
-                self.assertEqual(click.call_args.args[2], expected_point)
-                self.assertIn(expected_key, click.call_args.kwargs["key"])
-                self.assertEqual(confirm.call_args.args[2], activity_rewards.TOKEN_CONFIRM_POINT)
-
-    def test_exchange_waits_through_animation_then_closes_direct_settlement(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        animation = Image.new("RGB", (1280, 720))
-        reward = Image.new("RGB", (1280, 720))
-        logger = MagicMock()
-        with (
-            patch("activity_rewards._activity_token_balance", return_value=(30, {})),
-            patch("activity_rewards.click_ratio_logged") as click,
-            patch("activity_rewards.safe_capture_client", side_effect=[animation, reward]),
-            patch(
-                "activity_rewards.recognize_reward_overlay_labels",
-                side_effect=lambda candidate: (candidate is reward, {}),
-            ),
-            patch("activity_rewards.recognize_activity_controls", return_value=({}, {})),
-            patch("activity_rewards.time.sleep"),
-            patch("activity_rewards._click_then_return") as confirm,
-            patch(
-                "activity_rewards._return_to_activity_index",
-                return_value=(True, image, "closed direct settlement"),
-            ) as return_index,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=logger, dry_run=False
-            )
-
-        self.assertTrue(ok, reason)
-        click.assert_called_once()
-        self.assertEqual(click.call_args.args[2], activity_rewards.TOKEN_EXCHANGE_BATCH_POINT)
-        confirm.assert_not_called()
-        return_index.assert_called_once_with(123, reward, logger=logger, dry_run=False)
-
-    def test_exchange_waits_for_ocr_confirmed_dialog_before_confirming(self) -> None:
-        fixtures = Path(__file__).parent / "fixtures/recognition"
-        image = Image.open(fixtures / "activity-exchange-available.png")
-        opening = Image.open(fixtures / "activity-exchange-opening.png")
-        dialog = Image.open(fixtures / "activity-exchange-confirmation.png")
-        self.addCleanup(image.close)
-        self.addCleanup(opening.close)
-        self.addCleanup(dialog.close)
-        logger = MagicMock()
-        with (
-            patch("activity_rewards._click_ratio_logged") as click,
-            patch("activity_rewards.safe_capture_client", side_effect=[opening, dialog, dialog]) as capture,
-            patch("activity_rewards.time.sleep"),
-            patch("activity_rewards.time.monotonic", side_effect=[0, 10, 22]),
-            patch("activity_rewards.classify_state") as generic,
-            patch("activity_rewards.recognize_reward_overlay_labels", return_value=(False, {})),
-            patch("activity_rewards._return_to_activity_index") as return_index,
-            patch(
-                "activity_rewards._click_then_return", return_value=(True, image, "confirmed")
-            ) as confirm,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=logger, dry_run=False
-            )
-
-        self.assertTrue(ok, reason)
-        click.assert_called_once()
-        self.assertEqual(capture.call_count, 3)
-        generic.assert_not_called()
-        return_index.assert_not_called()
-        confirm.assert_called_once_with(
-            123, dialog, activity_rewards.TOKEN_CONFIRM_POINT,
-            key="activity_token_confirm", logger=logger, dry_run=False,
-        )
-
-    def test_exchange_unknown_result_times_out_without_confirm_or_success(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        with (
-            patch("activity_rewards._activity_token_balance", return_value=(30, {})),
-            patch("activity_rewards.click_ratio_logged") as click,
-            patch("activity_rewards.safe_capture_client", return_value=image),
-            patch("activity_rewards.recognize_reward_overlay_labels", return_value=(False, {})),
-            patch("activity_rewards.recognize_activity_controls", return_value=({}, {})),
-            patch("activity_rewards.classify_state", return_value=("unknown", {})),
-            patch("activity_rewards.time.monotonic", side_effect=[0, 100]),
-            patch("activity_rewards._return_to_activity_index") as return_index,
-            patch("activity_rewards._click_then_return") as confirm,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123, image, logger=MagicMock(), dry_run=False
-            )
-
-        self.assertFalse(ok)
-        self.assertIn("timeout", reason)
-        click.assert_called_once()
-        return_index.assert_not_called()
-        confirm.assert_not_called()
-
-    def test_exchange_does_not_click_when_balance_is_zero(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        with (
-            patch(
-                "activity_rewards._activity_token_balance",
-                return_value=(0, {"available": True}),
-            ),
-            patch("activity_rewards.click_ratio_logged") as click,
-        ):
-            ok, _image, reason = activity_rewards._handle_token_exchange(
-                123,
-                image,
-                logger=MagicMock(),
-                dry_run=False,
-            )
-
-        self.assertFalse(ok)
-        self.assertIn("代币为 0", reason)
-        click.assert_not_called()
+                    ok, _, reason = activity_rewards._handle_token_exchange(123, image, logger=logger, dry_run=False)
+                self.assertTrue(ok, reason)
+                click.assert_called_once()
+                pending = root / "state" / "pending.json"
+                self.assertTrue(pending.is_file())
+                target = direct if reward else confirm
+                self.assertIn(pending, target.call_args.args)
+                self.assertEqual(confirm.called, not reward)
+                self.assertEqual(direct.called, reward)
 
     @patch("activity_rewards._click_then_return")
-    @patch("activity_rewards._read_texts_at", return_value=(["21"], {"available": True}))
+    @patch("activity_rewards._read_texts_at", return_value=(["25"], {"available": True}))
     def test_roulette_uses_ten_spin_when_balance_allows_it(
         self,
         _read: MagicMock,

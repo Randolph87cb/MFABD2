@@ -1,5 +1,6 @@
 """Complete detail identity after settlement, without reading names from the list."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -81,6 +82,22 @@ class ActivityDetailIdentityTests(unittest.TestCase):
             ok, _, reason = activity._handle_activity("token_exchange", 123, image, logger=MagicMock(), dry_run=True)
             self.assertFalse(ok)
             self.assertTrue(reason.startswith("deferred:"))
+            click.assert_not_called()
+
+    def test_old_unsettled_exchange_is_saved_from_original_board_without_input(self):
+        with Image.open(FIXTURES / "activity-exchange-available.png") as image, \
+                tempfile.TemporaryDirectory() as folder, \
+                patch.object(activity, "EXCHANGE_STATE_ROOT", Path(folder)), \
+                patch.object(activity, "click_ratio_logged") as click:
+            logger = activity.RunLogger(Path(folder) / "log")
+            scaled = image.resize((1600, 900))
+            self.assertTrue(activity._same_exchange_board(image, scaled))
+            self.assertFalse(activity._handle_token_exchange(123, scaled, logger=logger, dry_run=False)[0])
+            path, record = activity._pending_exchange()
+            self.assertTrue(path.is_file())
+            self.assertEqual((record["game_day"], record["balance"], record["count"]), ("2026-12-17", 595, 95))
+            self.assertNotIn("reward", record)
+            self.assertFalse(activity._handle_token_exchange(123, image, logger=logger, dry_run=False)[0])
             click.assert_not_called()
 
     def test_next_exchange_uses_current_balance_and_ocr_button_after_selection(self):

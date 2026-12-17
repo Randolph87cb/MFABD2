@@ -14,8 +14,9 @@ from chapter_collection import _crop_text, _entries as _ocr_entries, _one, _writ
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from quick_hunt import _rice_ocr_engine
+from receipt_scope import ReceiptBlocked, require_receipt_day
 from reward_flow import (_recognize_actionable_home, click_ratio_logged, navigate_from_home,
-                         prepare_actionable_home, wait_for_recognition)
+                         prepare_actionable_home, swipe_ratio_logged, wait_for_recognition)
 
 
 STATE_ROOT = Path(__file__).resolve().parents[1] / "state/daily_settlement"
@@ -115,37 +116,67 @@ def free_hand_errors(image, y):
     return errors
 
 
-def business_at_top(image, entries):
-    """List position is independent of a grey reward action's OCR confidence."""
+HUNT_HEADINGS = ("狩猎场", "哥布林遗迹", "史莱姆王国", "圣石洞穴")
+CUSTOMER_NEIGHBOR_HEADINGS = (*HUNT_HEADINGS, TITLES["restaurant_income"],
+                             TITLES["fishing_basket"], "任务奖励", "玩法奖励",
+                             r"免费抽抽乐[一－—-]服装", r"免费抽抽乐[一－—-]装备")
+
+
+def hunt_rows(image, entries):
+    """Locate the contiguous complete battle rows in either settlement order."""
     from PIL import ImageOps
     def heading(text, y):
         if _one(entries, text, (350, y - 30, 510, y + 30)):
             return True
         crop = ImageOps.autocontrast(image.crop((353, y - 22, 355 + 31 * len(text), y + 22)).convert("L")).convert("RGB")
         return bool(_crop_text(crop, (0, 0, crop.width, crop.height), text))
-    return heading("狩猎场", 160) and heading("圣石洞穴", 592)
+    matching = []
+    for start in (160, 304, 448, 592):
+        rows = {title: start + index * 144 for index, title in enumerate(HUNT_HEADINGS)}
+        if all(heading(title, y) for title, y in rows.items()):
+            matching.append(rows)
+    return matching[0] if len(matching) == 1 else {}
 
 
-def read_business_item(image, item, details):
+def business_at_top(image, entries):
+    return bool(hunt_rows(image, entries))
+
+
+def _customer_neighbors(entries, y):
+    titles = [(text, position) for x, position, text, score in entries
+              if 330 <= x <= 720 and 145 <= position <= 1080 and score >= .90
+              and re.fullmatch("|".join(CUSTOMER_NEIGHBOR_HEADINGS), text)]
+    before = [text for text, position in titles if abs(position - (y - 144)) <= 7]
+    after = [text for text, position in titles if abs(position - (y + 144)) <= 7]
+    return (before[0], after[0]) if len(before) == len(after) == 1 and before != after else None
+
+
+def _customer_neighbors_joined(entries, neighbors):
+    if not neighbors:
+        return False
+    rows = [[y for x, y, text, score in entries if 330 <= x <= 720 and 145 <= y <= 1080
+             and score >= .90 and text == heading] for heading in neighbors]
+    return all(len(row) == 1 for row in rows) and 137 <= rows[1][0] - rows[0][0] <= 151
+
+
+def read_business_item(image, item, details, *, scrolled=False, customer_neighbors=None):
     """Only complete rows at the demonstrated top of the list grant input."""
     entries = details["texts"]
-    if not business_at_top(image, entries):
+    if not scrolled and not business_at_top(image, entries):
         raise ValueError("business list is not at verified top")
-    return _business_row(image, item, entries)
-
-
-def _business_row(image, item, entries):
     target = _title(entries, item)
     if target is None:
         # After claiming customers their entire row disappears. A complete,
         # adjacent income/basket pair proves absence; a missing OCR alone does not.
         income, basket = _title(entries, "restaurant_income"), _title(entries, "fishing_basket")
-        if item == "regular_customers" and income and basket and 138 <= basket[1] - income[1] <= 150:
-            return {"status": "absent"}
+        if item == "regular_customers":
+            if ((income and basket and income[1] > 590 and 138 <= basket[1] - income[1] <= 150)
+                    or _customer_neighbors_joined(entries, customer_neighbors)):
+                return {"status": "absent"}
         raise ValueError("item missing, ambiguous or partially visible")
     _, y = target
-    if item == "regular_customers" and _one(entries, "完成", (2070, y + 25, 2165, y + 65)):
-        if not _one(entries, "常客", (300, y + 25, 390, y + 70)):
+    if item == "regular_customers" and _field(image, entries, "完成", (2070, y + 25, 2165, y + 65)):
+        if not _field(image, entries, "常客", (300, y + 25, 390, y + 70)):
             raise ValueError("completed customer context missing")
         return {"status": "absent", "title_y": round(y)}
     action = "回收" if item == "fishing_basket" else "结算"
@@ -202,7 +233,7 @@ def _wait(hwnd, logger, label, recognize):
     return image, details
 
 
-def _open(hwnd, logger, dry_run=False):
+def _open(hwnd, logger, dry_run=False, *, for_restaurant=False):
     image = safe_capture_client(hwnd, logger=logger)
     state, details = recognize_settlement_page(image)
     if state != "daily":
@@ -223,10 +254,10 @@ def _open(hwnd, logger, dry_run=False):
             raise RuntimeError("daily-settlement entry unverified")
     if not dry_run:
         entries = details["texts"]
-        # A reordered first row needs no tab reset. This only suppresses
-        # navigation; the restaurant link and claim paths verify their own rows.
+        # Avoid resetting an already open list. Its consumers still verify their own rows.
         income = _title(entries, "restaurant_income")
-        if not _one(entries, "狩猎场", (340, 130, 450, 185)) and not (income and abs(income[1] - 160) <= 3):
+        restaurant_visible = income and (for_restaurant or abs(income[1] - 160) <= 3)
+        if not restaurant_visible and not business_at_top(image, entries):
             _click(hwnd, image, (209, 180), "daily_settlement_reset_tab", logger)
             image, details = _wait(hwnd, logger, "settlement-top", _page("daily"))
     return image, details
@@ -258,32 +289,24 @@ def return_from_settlement(hwnd, image, *, logger):
 
 
 def _restaurant_link(hwnd, image, details, logger, label):
-    """Return only the restaurant link position, never a claimable row."""
-    entries = details.get("texts", [])
-    income = _title(entries, "restaurant_income")
-    if not income or business_at_top(image, entries):
-        return image, details, read_business_item(image, "restaurant_income", details)["title_y"]
-
-    # Completed hunts can move below the business rows. Verify the visible
-    # restaurant and its neighbour twice without changing receipt eligibility.
-    def position(frame, texts):
+    def position(texts):
         target = _title(texts, "restaurant_income")
-        if not target:
-            return None
-        for item in ("regular_customers", "fishing_basket"):
-            neighbour = _title(texts, item)
-            if neighbour and 138 <= neighbour[1] - target[1] <= 150:
-                row = _business_row(frame, "restaurant_income", texts)
-                return row["title_y"], item, round(neighbour[1])
+        if target:
+            for item in ("regular_customers", "fishing_basket"):
+                neighbor = _title(texts, item)
+                if neighbor and 138 <= neighbor[1] - target[1] <= 150:
+                    return round(target[1]), item, round(neighbor[1])
         return None
 
-    previous = position(image, entries)
+    if not _title(details["texts"], "restaurant_income"):
+        raise RuntimeError("complete restaurant income heading unverified")
+    previous = position(details["texts"])
 
     def stable(frame):
         nonlocal previous
         state, fresh = recognize_settlement_page(frame)
         same_source = state == "daily" and fresh["resources"] == details["resources"]
-        current = position(frame, fresh["texts"]) if same_source else None
+        current = position(fresh["texts"]) if same_source else None
         ok = (current is not None and previous is not None and current[1] == previous[1]
               and all(abs(current[i] - previous[i]) <= 3 for i in (0, 2)))
         previous = current
@@ -299,7 +322,7 @@ def enter_settlement_restaurant(*, dry_run, log_root):
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
-        image, details = _open(hwnd, logger, dry_run)
+        image, details = _open(hwnd, logger, dry_run, for_restaurant=True)
         if dry_run:
             return True, "dry-run restaurant navigation; no input"
         image, details, link_y = _restaurant_link(hwnd, image, details, logger, "restaurant-link")
@@ -357,18 +380,21 @@ def _load_record(path, day, item):
     if record["status"] == "completed":
         if (not record.get("reward") or len(record.get("post", [])) != 2
                 or not all(Path(p).is_file() for p in [record["reward"], *record["post"]])):
-            raise ValueError("completed settlement evidence missing")
+            raise ReceiptBlocked(f"completed settlement evidence missing: {path}")
         if item == "batch" and record.get("mode") == "zero_price_claims":
             if (record.get("fee") != 0 or record.get("fee_verified") is not True
                     or len(record.get("home", [])) != 2 or len(record.get("post_business", [])) != 2
                     or not all(Path(p).is_file() for p in [*record["home"], *record["post_business"]])):
-                raise ValueError("completed batch accounting/home evidence missing")
+                raise ReceiptBlocked(f"completed batch accounting/home evidence missing: {path}")
+            if "post_customers" in record and (len(record["post_customers"]) != 2
+                    or not all(Path(p).is_file() for p in record["post_customers"])):
+                raise ReceiptBlocked(f"completed reordered batch customer evidence missing: {path}")
             if record.get("reconciliation") == "same_day_readonly":
                 fee_post = record.get("fee_post", [])
                 baseline = record.get("accounting_home_before", [])
                 if (len(fee_post) != 2 or len(baseline) != 2 or len(record.get("accounting_balances", [])) != 3
                         or not all(Path(p).is_file() for p in [*fee_post, *baseline])):
-                    raise ValueError("completed batch reconciliation evidence missing")
+                    raise ReceiptBlocked(f"completed batch reconciliation evidence missing: {path}")
     return record
 
 
@@ -390,28 +416,150 @@ def unresolved_settlement_reason(path, record, day):
 
 
 def batch_covers(item):
-    """All settlement executors share unresolved-batch and coverage gates."""
+    """Share a receipt across components within its original daily reset."""
     day = game_day_key()
-    current = None
-    for path in STATE_ROOT.glob("*/batch.json"):
-        record = _load_record(path, path.parent.name, "batch")
-        if record["status"] != "completed":
-            raise RuntimeError(unresolved_settlement_reason(path, record, day))
-        if path.parent.name == day:
-            current = record
+    check_batch_scope(day, STATE_ROOT)
+    path = STATE_ROOT / day / "batch.json"
+    current = _load_record(path, day, "batch")
+    if current and current["status"] != "completed":
+        # The owner remains able to attempt same-day read-only reconciliation.
+        raise ReceiptBlocked(unresolved_settlement_reason(path, current, day))
     return bool(current and item in current.get("coverage", []))
 
 
-def _sample(hwnd, logger, item, label):
+def check_batch_scope(day, root):
+    for path in root.glob("*/batch.json"):
+        prior_day = path.parent.name
+        require_receipt_day(prior_day, day)
+        if prior_day == day:
+            continue
+        earlier = json.loads(path.read_text(encoding="utf-8"))
+        if (earlier.get("version") != 1 or earlier.get("game_day") != prior_day
+                or earlier.get("item") != "batch" or earlier.get("status") not in {"completed", "action_pending"}):
+            raise ReceiptBlocked(f"invalid prior batch identity: {path}")
+        if earlier["status"] == "action_pending" and (
+                earlier.get("mode") != "zero_price_claims" or earlier.get("fee") != 0):
+            raise ReceiptBlocked(unresolved_settlement_reason(path, earlier, day))
+
+
+def _sample(hwnd, logger, item, label, *, scrolled=False, customer_neighbors=None):
     image = safe_capture_client(hwnd, logger=logger)
     state, details = recognize_settlement_page(image)
     path = logger.save_image(image, label + ".png")
     if state != "daily":
         raise RuntimeError("settlement page unverified; no claim")
-    row = read_business_item(image, item, details)
+    row = (read_business_item(image, item, details, scrolled=True, customer_neighbors=customer_neighbors)
+           if scrolled else read_business_item(image, item, details))
     logger.event(action="settlement_sample", item=item, row=row,
                  resources=details["resources"], screenshot=str(path))
     return image, details, row, str(path.resolve())
+
+
+def _customer_scan_rows(entries):
+    """Collect complete, uniquely recognized headings for list coverage."""
+    patterns = (*CUSTOMER_NEIGHBOR_HEADINGS, TITLES["regular_customers"], "助手工作情况")
+    headings = {}
+    for x, y, text, score in entries:
+        limit = 1100 if text == "助手工作情况" else 1080
+        if 330 <= x <= 720 and 145 <= y <= limit and score >= .90:
+            for pattern in patterns:
+                if re.fullmatch(pattern, text):
+                    if pattern in headings:
+                        return {}
+                    headings[pattern] = round(y)
+                    break
+    return headings
+
+
+def _locked_list_end(image, y):
+    return bool(_crop_text(image, (300, y + 35, 940, y + 75),
+                           "在.*奇幻广场.*领地中为助手分配工作后解锁。"))
+
+
+def _customer_list_covers_absence(start, edges):
+    """Every known non-customer row must link from the verified top to the helper."""
+    required = {*CUSTOMER_NEIGHBOR_HEADINGS, "助手工作情况"}
+    current, seen = start, set()
+    while current in required - seen:
+        seen.add(current)
+        if current == "助手工作情况":
+            return seen == required
+        destinations = edges.get(current, set())
+        if len(destinations) != 1:
+            return False
+        current = next(iter(destinations))
+    return False
+
+
+def _show_customers(hwnd, image, details, logger, *, neighbors=None):
+    """Read a full customer row or prove absence across overlapping list views."""
+    def read(frame, info):
+        try:
+            read_business_item(frame, "regular_customers", info, scrolled=True, customer_neighbors=neighbors)
+        except ValueError:
+            return False
+        return True
+
+    if read(image, details):
+        return image, details
+    if not business_at_top(image, details["texts"]):
+        raise RuntimeError("customer scroll source unverified")
+    resources = details["resources"]
+    previous = _customer_scan_rows(details["texts"])
+    start = next((name for name, y in previous.items() if abs(y - 160) <= 5), None)
+    edges = {}
+    customer_seen = False
+
+    def observe(rows):
+        nonlocal customer_seen
+        customer_seen |= TITLES["regular_customers"] in rows
+        ordered = sorted(rows.items(), key=lambda entry: entry[1])
+        for (first, y), (second, next_y) in zip(ordered, ordered[1:]):
+            if 137 <= next_y - y <= 151:
+                edges.setdefault(first, set()).add(second)
+
+    observe(previous)
+    for attempt in range(3):
+        swipe_ratio_logged(hwnd, image, (1000 / 2304, 870 / 1296), (1000 / 2304, 560 / 1296),
+                           key=f"settlement_reordered_customers_{attempt}", logger=logger,
+                           foreground=True, duration=.6)
+        earlier = None
+        earlier_frame = None
+
+        def settled(frame):
+            nonlocal earlier, earlier_frame
+            state, info = recognize_settlement_page(frame)
+            if state != "daily" or info["resources"] != resources:
+                earlier = earlier_frame = None
+                return False, info
+            rows = _customer_scan_rows(info["texts"])
+            stable = (earlier is not None and len(rows) >= 2 and rows.keys() == earlier.keys()
+                      and all(abs(y - earlier[name]) <= 3 for name, y in rows.items()))
+            first, first_rows = earlier_frame, earlier
+            earlier, earlier_frame = rows, frame
+            if not stable:
+                return False, info
+            overlap = set(rows).intersection(previous)
+            shifts = [previous[name] - rows[name] for name in overlap]
+            contiguous = len(overlap) >= 2 and max(shifts) - min(shifts) <= 6 and min(shifts) >= -3
+            if read(frame, info):
+                return True, info
+            if contiguous:
+                observe(rows)
+            end = rows.get("助手工作情况")
+            if (contiguous and not customer_seen and end and _customer_list_covers_absence(start, edges)
+                    and _locked_list_end(first, first_rows["助手工作情况"]) and _locked_list_end(frame, end)):
+                paths = [str(logger.save_image(item, f"customer-list-absent-{index}.png").resolve())
+                         for index, item in enumerate((first, frame), 1)]
+                logger.event(action="customer_list_absent", screenshot_paths=paths, rows=rows)
+                return True, {**info, "customer_scan_post": paths}
+            return True, info
+
+        image, details = _wait(hwnd, logger, "settlement-customers-visible", settled)
+        if details.get("customer_scan_post") or read(image, details):
+            return image, details
+        previous = _customer_scan_rows(details["texts"])
+    raise RuntimeError("customer row or continuous settlement list unverified")
 
 
 def same_business_source(first, second):
@@ -435,14 +583,23 @@ def same_business_source(first, second):
     return True
 
 
-def _claim_item(hwnd, logger, item, path, day):
-    samples = [_sample(hwnd, logger, item, f"{item}-before-{i}") for i in (1, 2)]
+def _claim_item(hwnd, logger, item, path, day, *, scrolled=False):
+    neighbors = None
+    def sample(label):
+        if scrolled:
+            return _sample(hwnd, logger, item, label, scrolled=True, customer_neighbors=neighbors)
+        return _sample(hwnd, logger, item, label)
+    samples = [sample(f"{item}-before-{i}") for i in (1, 2)]
     image, details, row, screenshot = samples[-1]
     first = samples[0]
     if first[1]["resources"] != details["resources"] or not same_business_source(first[2], row):
         raise RuntimeError("inconsistent source; no claim")
     if row["status"] in {"absent", "empty"}:
         return False
+    if scrolled and item == "regular_customers":
+        neighbors = _customer_neighbors(details["texts"], row["title_y"])
+        if not neighbors or neighbors != _customer_neighbors(first[1]["texts"], first[2]["title_y"]):
+            raise RuntimeError("customer neighboring rows not verified before input")
     if "seconds" in row:
         elapsed = row["seconds"] - first[2]["seconds"]
         if not 0 <= elapsed <= 60:
@@ -464,10 +621,19 @@ def _claim_item(hwnd, logger, item, path, day):
     record["reward_kinds"] = reward["kinds"]
     _write_record(path, record)
     _click(hwnd, image, (900, 1120), "dismiss_" + item, logger)
-    _wait(hwnd, logger, item + "-after", _page("daily"))
+    after_image, after_page = _wait(hwnd, logger, item + "-after", _page("daily"))
+    if scrolled and item == "regular_customers":
+        _, after_page = _show_customers(hwnd, after_image, after_page, logger, neighbors=neighbors)
+        scan_post = after_page.get("customer_scan_post")
+        if scan_post:
+            if after_page["resources"] != details["resources"]:
+                raise RuntimeError("resources changed after single settlement; pending, no replay")
+            record.update(status="completed", post=scan_post, verified_at=datetime.now(GAME_ZONE).isoformat())
+            _write_record(path, record)
+            return True
     post = []
     for index in (1, 2):
-        _, after, changed, capture = _sample(hwnd, logger, item, f"{item}-post-{index}")
+        _, after, changed, capture = sample(f"{item}-post-{index}")
         if after["resources"] != details["resources"]:
             raise RuntimeError("resources changed after single settlement; pending, no replay")
         if item == "regular_customers":
@@ -491,12 +657,10 @@ def run_settlement_business(*, dry_run, log_root):
         if all(covered.values()):
             from settlement_batch import run_settlement_batch
             return run_settlement_batch(dry_run=dry_run, log_root=logger.root / "batch-receipt")
-        # An unresolved dispatch does not become replayable just because 08:00 passed.
+        # Settle only what the current rows actually offer. Older records are retained.
         for prior in STATE_ROOT.glob("*/*.json"):
-            if prior.parent.name != day and prior.stem in ITEMS:
-                old = json.loads(prior.read_text(encoding="utf-8"))
-                if old.get("status") != "completed":
-                    raise RuntimeError("prior settlement input unresolved; read-only accounting required: " + str(prior))
+            if prior.stem in ITEMS:
+                require_receipt_day(prior.parent.name, day)
         records = {item: _load_record(STATE_ROOT / day / (item + ".json"), day, item) for item in ITEMS}
         if any(record and record["status"] == "action_pending" for record in records.values()):
             # Only capture for accounting. Never dismiss, navigate or re-send.
@@ -504,7 +668,7 @@ def run_settlement_business(*, dry_run, log_root):
             if hwnd:
                 image = safe_capture_client(hwnd, logger=logger)
                 logger.save_image(image, "pending-readonly.png")
-            raise RuntimeError("settlement input pending; read-only accounting required, no replay or legacy fallback")
+            raise ReceiptBlocked("settlement input pending; read-only accounting required, no replay or legacy fallback")
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
@@ -521,12 +685,28 @@ def run_settlement_business(*, dry_run, log_root):
                     raise RuntimeError(return_reason)
             logger.event(action="stop", result="skipped", reason=reason)
             return True, reason
-        _open(hwnd, logger, dry_run)
+        opened = _open(hwnd, logger, dry_run)
         if dry_run:
             return True, "dry-run business settlement; no input or journal write"
+        image, details = opened
         claimed = []
-        for item in ITEMS:
-            if not covered[item] and records[item] is None and _claim_item(hwnd, logger, item, STATE_ROOT / day / (item + ".json"), day):
+        rows = hunt_rows(image, details["texts"])
+        reordered = rows.get("狩猎场", 160) != 160
+        items = ("restaurant_income", "fishing_basket", "regular_customers") if reordered else ITEMS
+        for item in items:
+            if covered[item] or records[item] is not None:
+                continue
+            path = STATE_ROOT / day / (item + ".json")
+            if reordered and item == "regular_customers":
+                current = safe_capture_client(hwnd, logger=logger)
+                state, fresh = recognize_settlement_page(current)
+                if state != "daily" or not business_at_top(current, fresh["texts"]):
+                    raise RuntimeError("customer scroll source unverified")
+                _, customer_details = _show_customers(hwnd, current, fresh, logger)
+                if not customer_details.get("customer_scan_post") and _claim_item(
+                        hwnd, logger, item, path, day, scrolled=True):
+                    claimed.append(item)
+            elif _claim_item(hwnd, logger, item, path, day):
                 claimed.append(item)
         image = safe_capture_client(hwnd, logger=logger)
         ok, reason = return_from_settlement(hwnd, image, logger=logger)

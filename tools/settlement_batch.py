@@ -11,14 +11,16 @@ from PIL import Image, ImageOps
 
 from chapter_collection import _one, _crop_text, _entries, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _load_record, _open, _page, _wait,
+                              _customer_neighbors, _locked_list_end, _sample as _sample_business, _show_customers,
                               recognize_settlement_page, recognize_business_reward, return_from_settlement,
                               same_business_source, free_hand_errors, business_at_top, TITLES, _field,
-                              unresolved_settlement_reason)
+                              unresolved_settlement_reason, check_batch_scope, hunt_rows)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
 from settlement_hunt import resource_values
 from season_activity import recognize_season_home
+from receipt_scope import ReceiptBlocked, require_receipt_day
 
 POTION_DAILY_LIMIT = 300  # User authorization, 2026-12-04; never buy resources.
 CONTENT = ("天赋技能[一－—-]派遣", "恶魔城", "末日之书", "广场[一－—-]女神像祈祷")
@@ -141,8 +143,7 @@ def read_claims(image, details):
     # Claimed customer rows disappear, changing the list height. The locked
     # assistant text belongs to its current heading, not an old screen offset.
     helper_y = round(helpers[0][1])
-    if not _crop_text(image, (300, helper_y + 35, 940, helper_y + 75),
-                      "在.*奇幻广场.*领地中为助手分配工作后解锁。"):
+    if not _locked_list_end(image, helper_y):
         raise ValueError("assistant unlocked/unknown; outside migrated scope")
     counts = []
     for pattern in CONTENT:
@@ -162,14 +163,14 @@ def read_claims(image, details):
     return result
 
 
-def _sample(hwnd, logger, label, *, top=False):
+def _sample(hwnd, logger, label, *, top=False, business_items=ITEMS):
     image = safe_capture_client(hwnd, logger=logger)
     state, details = recognize_settlement_page(image)
     path = str(logger.save_image(image, label + ".png").resolve())
     if state != "daily":
         raise RuntimeError("settlement page unverified: " + str(details.get("error")))
     try:
-        rows = {item: read_business_item(image, item, details) for item in ITEMS} if top else read_claims(image, details)
+        rows = {item: read_business_item(image, item, details) for item in business_items} if top else read_claims(image, details)
     except (ValueError, RuntimeError, KeyError) as exc:
         logger.event(action="batch_sample_rejected", label=label, reason=str(exc), screenshot=path)
         raise
@@ -279,13 +280,16 @@ def _hand_ready(image, y):
     return errors[0] < errors[1]
 
 
-def _top(hwnd, logger, label="batch-top"):
+def _top(hwnd, logger, label="batch-top", *, verify_business=True):
     image, details = _settled_list(hwnd, logger, label + "-source")
     for attempt in range(3):
         try:
-            for item in ITEMS:
-                read_business_item(image, item, details)
-            return
+            if not business_at_top(image, details["texts"]):
+                raise ValueError("business list is not at verified top")
+            if verify_business:
+                for item in ITEMS:
+                    read_business_item(image, item, details)
+            return image, details
         except ValueError as exc:
             path = logger.save_image(image, f"{label}-probe-{attempt}.png")
             logger.event(action="batch_top_probe", attempt=attempt, reason=str(exc), screenshot=str(path))
@@ -316,10 +320,10 @@ def _done(logger, reason):
 def _pending_sources(record, day):
     """Re-read original transaction evidence before permitting accounting navigation."""
     if record.get("mode") != "zero_price_claims" or record.get("fee") != 0:
-        raise RuntimeError("batch input unresolved; original zero-price scope missing; never replay")
+        raise ReceiptBlocked("batch input unresolved; original zero-price scope missing; never replay")
     reserved = datetime.fromisoformat(record["reserved_at"])
     if reserved.tzinfo is None or game_day_key(reserved) != day or reserved > datetime.now(GAME_ZONE):
-        raise RuntimeError("batch reservation day/time invalid; never replay")
+        raise ReceiptBlocked("batch reservation day/time invalid; never replay")
     with Image.open(record["home_before"]) as image:
         found, details = recognize_season_home(image)
     balances = tuple(record["home_balances"])
@@ -368,18 +372,23 @@ def _original_fee_post(record):
                 candidates.clear()
             elif event.get("key") == "batch_dismiss_reward" and dispatches == 1:
                 dismissed = True
-        if not event.get("screenshot"):
+        if event.get("action") != "wait_recognition" or not event.get("screenshot"):
             continue
         path = Path(event["screenshot"]).resolve()
-        # Invalidate earlier meanings even when the last use was not a valid
-        # daily page. Never read a capture outside this transaction directory.
+        # Repeated waits may overwrite captures. Timeout events only refer to
+        # the last saved frame and do not replace it.
         candidates.pop(path, None)
-        details = event.get("details", {})
-        if (dismissed and event.get("action") == "wait_recognition"
-                and details.get("state") == "daily" and path.parent == root):
+        details = event.get("details") or {}
+        label = event.get("label", "")
+        if (dismissed and path.parent == root
+                and (label == "batch-after" or label.startswith(("batch-post-top", "batch-post-list"))
+                     or details.get("state") == "daily")):
             candidates[path] = details.get("resources")
     if dispatches != 1:
-        raise RuntimeError("batch original dispatch evidence invalid; never replay")
+        raise ReceiptBlocked("batch original dispatch evidence invalid; never replay")
+    existing = [path for path in candidates if path.is_file()]
+    if len(existing) < 2:
+        raise ReceiptBlocked("batch original post-fee captures missing; never replay")
     expected = (record["home_balances"][2], 0, 0)
     verified = []
     for path, logged in candidates.items():
@@ -388,7 +397,7 @@ def _original_fee_post(record):
         with Image.open(path) as image:
             state, details = recognize_settlement_page(image)
         if state == "daily":
-            if resource_values(details) != expected or details["resources"] != tuple(logged or ()):
+            if resource_values(details) != expected or (logged and details["resources"] != tuple(logged)):
                 raise RuntimeError("batch original post-fee resources changed/conflicting; never replay")
             verified.append(str(path))
     if len(verified) < 2:
@@ -397,11 +406,16 @@ def _original_fee_post(record):
 
 
 def _account_business(hwnd, logger, record, balances):
-    _top(hwnd, logger, label="batch-post-top")
+    top_image, top_details = _top(hwnd, logger, label="batch-post-top", verify_business=False)
+    reordered = hunt_rows(top_image, top_details["texts"]).get("狩猎场", 160) != 160
     post_business = []
     previous = None
     for index in (1, 2):
-        sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True)
+        if reordered:
+            sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True,
+                             business_items=("restaurant_income", "fishing_basket"))
+        else:
+            sample = _sample(hwnd, logger, f"batch-business-post-{index}", top=True)
         if resource_values(sample[1]) != (balances[2], 0, 0):
             raise RuntimeError("batch post resources changed; pending, never replay")
         for item, changed in sample[2].items():
@@ -425,6 +439,29 @@ def _account_business(hwnd, logger, record, balances):
                     raise RuntimeError("business accounting frames changed; pending, never replay")
         previous = sample[2]
         post_business.append(sample[3])
+    if reordered:
+        neighbors = None
+        prior_y = record["business"]["regular_customers"].get("title_y")
+        if prior_y:
+            with Image.open(record["business_before"]) as original:
+                neighbors = _customer_neighbors(_entries(original), prior_y)
+        image, customer_details = _show_customers(hwnd, sample[0], sample[1], logger, neighbors=neighbors)
+        scan_post = customer_details.get("customer_scan_post")
+        if scan_post:
+            if resource_values(customer_details) != (balances[2], 0, 0):
+                raise RuntimeError("reordered customer scan resources changed; pending, never replay")
+            record["post_customers"] = scan_post
+            return image, post_business
+        post_customers = []
+        for index in (1, 2):
+            image, details, row, capture = _sample_business(
+                hwnd, logger, "regular_customers", f"batch-customer-post-{index}",
+                scrolled=True, customer_neighbors=neighbors)
+            if row["status"] != "absent" or resource_values(details) != (balances[2], 0, 0):
+                raise RuntimeError("reordered customer state or resources not settled; pending, never replay")
+            post_customers.append(capture)
+        record["post_customers"] = post_customers
+        return image, post_business
     return sample[0], post_business
 
 
@@ -480,15 +517,21 @@ def run_settlement_batch(*, dry_run, log_root):
                  enabled_fee=0, combined_battles=False)
     try:
         day = game_day_key()
+        check_batch_scope(day, STATE_ROOT)
         for path in STATE_ROOT.glob("*/*.json"):
+            require_receipt_day(path.parent.name, day)
+        for path in (STATE_ROOT / day).glob("*.json"):
             prior = json.loads(path.read_text(encoding="utf-8"))
             if (prior.get("status") != "completed"
                     and path != STATE_ROOT / day / "batch.json"):
-                raise RuntimeError(unresolved_settlement_reason(path, prior, day))
+                raise ReceiptBlocked(unresolved_settlement_reason(path, prior, day))
         receipt = batch_receipt(day)
         if receipt and receipt["status"] == "action_pending":
-            _pending_sources(receipt, day)
-            fee_post = _original_fee_post(receipt)
+            try:
+                _pending_sources(receipt, day)
+                fee_post = _original_fee_post(receipt)
+            except (OSError, KeyError) as exc:
+                raise ReceiptBlocked(f"{unresolved_settlement_reason(STATE_ROOT / day / 'batch.json', receipt, day)}: {exc}") from exc
             if dry_run:
                 return _done(logger, "dry-run pending batch evidence verified; no navigation or journal change")
             hwnd = find_game_window()
@@ -524,7 +567,13 @@ def run_settlement_batch(*, dry_run, log_root):
         if any((STATE_ROOT / day / (item + ".json")).exists() for item in ITEMS):
             return _done(logger, "skipped:single-item business already started; retain canonical item records")
         home_image, balances, home_path = _home(hwnd, logger, "batch-home-before")
-        _open(hwnd, logger)
+        image, details = _open(hwnd, logger)
+        rows = hunt_rows(image, details["texts"])
+        if rows and rows["狩猎场"] != 160:
+            ok, reason = return_from_settlement(hwnd, image, logger=logger)
+            if not ok:
+                raise RuntimeError(reason)
+            return _done(logger, "skipped:reordered list requires individual claims; no batch intent/input")
         _top(hwnd, logger)
         top = [_sample(hwnd, logger, f"batch-business-before-{i}", top=True) for i in (1, 2)]
         try:

@@ -38,7 +38,7 @@ class ArenaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); path = root / "state/2026-12-03.json";path.parent.mkdir()
             path.write_text(json.dumps(dict(version=1, game_day="2026-12-03", status="action_pending")), encoding="utf-8")
-            with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "_click") as click, patch.object(a, "_enter") as entry:
+            with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "game_day_key", return_value="2026-12-03"), patch.object(a, "_click") as click, patch.object(a, "_enter") as entry:
                 ok, reason = a.run_settlement_arena(dry_run=False, log_root=root / "pending")
                 self.assertFalse(ok);self.assertIn("pending", reason);click.assert_not_called();entry.assert_not_called()
             with patch.object(a, "_load", return_value={"status": "completed"}), patch.object(a, "_enter") as entry:
@@ -83,8 +83,12 @@ class ArenaTests(unittest.TestCase):
                         value = json.loads((root / "state/2026-12-04.json").read_text(encoding="utf-8"))
                         self.assertEqual(value["status"], "action_pending" if failure else "completed")
                 if failure not in {None, "reserve"}:
-                    with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "_click") as click:
-                        self.assertFalse(a.run_settlement_arena(dry_run=False, log_root=root / "retry")[0]);click.assert_not_called()
+                    with patch.object(a, "STATE_ROOT", root / "state"), \
+                            patch.object(a, "game_day_key", return_value="2026-12-04"), \
+                            patch.object(a, "find_game_window") as window, patch.object(a, "_click") as click:
+                        self.assertFalse(a.run_settlement_arena(dry_run=False, log_root=root / "retry")[0])
+                    window.assert_not_called()
+                    click.assert_not_called()
 
 
 if __name__ == "__main__":unittest.main()

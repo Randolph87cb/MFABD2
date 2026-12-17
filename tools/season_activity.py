@@ -99,6 +99,7 @@ def recognize_season_home(image, *, entry=False):
                 subtitle = _crop_text(image, (1880, 975, 2150, 1035), r".+解锁")
             if not countdown or not subtitle:
                 return False, {**details, "error": "unverified season entry controls"}
+            details["season_countdown"] = countdown.group()
         return True, {**details, "balances": tuple(int(m.group().replace(",", "")) for m in balances)}
     except Exception as exc:
         return False, {"error": repr(exc)}

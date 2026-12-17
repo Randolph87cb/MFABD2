@@ -8,24 +8,29 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
-from chapter_collection import _one, _crop_text, _write_record, game_day_key, GAME_ZONE
-from daily_settlement import (STATE_ROOT, _click, _load_record, _open, _page, _wait,
+from chapter_collection import _one, _write_record, game_day_key, GAME_ZONE
+from daily_settlement import (STATE_ROOT, _click, _field, _load_record, _open, _page, _wait, hunt_rows,
                               batch_covers, recognize_business_reward, recognize_settlement_page, return_from_settlement)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
+from receipt_scope import ReceiptBlocked, require_receipt_day
 
-HUNTS = {"hunting_ground": ("狩猎场", 160, 1, 180, r"1\.野猪洞穴[·>▶▸，,]?中游", "rice"),
-         "crystal_cave": ("圣石洞穴", 592, 2, 60, r"[火水风光暗]之洞穴[·>▶▸]?极难", "torch")}
+HUNTS = {"hunting_ground": ("狩猎场", 1, {90, 180}, r"1\.野猪洞穴[·>▶▸，,]?(?:中游|普通)", "rice"),
+         "crystal_cave": ("圣石洞穴", 2, {60, 120}, r"[火水风光暗]之洞穴[·>▶▸]?极难", "torch")}
 
 
 def _free_balance(counter, item):
     # MAX and batch accounting require verified caps even at zero balance.
-    capacity = HUNTS[item][3]
-    amount, _, limit = counter.partition("/")
-    balance = int(amount)
-    if limit != str(capacity) or not 0 <= balance <= capacity:
+    capacities = HUNTS[item][2]
+    match = re.fullmatch(r"(0|[1-9]\d{0,2})/([1-9]\d{0,2})", counter)
+    if not match:
+        raise ValueError(f"invalid free resource counter: {counter}")
+    balance, capacity = map(int, match.groups())
+    # A limit change can leave a carry-over balance above today's cap.
+    carry_limit = max(capacities) if item == "hunting_ground" else capacity
+    if capacity not in capacities or balance > carry_limit:
         raise ValueError(f"{item} free resource outside verified capacity: {counter}")
     return balance
 
@@ -37,46 +42,39 @@ def resource_values(details):
 
 
 def read_hunt(image, item, details):
-    title, y, resource, capacity, target_pattern, icon = HUNTS[item]
+    title, resource, capacities, target_pattern, icon = HUNTS[item]
     entries = details["texts"]
-    titles = [text for x, cy, text, score in entries if 340 <= x <= 500 and y - 25 <= cy <= y + 25
-              and text == title and score >= .95]
-    # The shortcut arrow can merge into the title as a spurious "2". Isolate
-    # the complete word, keeping the numeric fields' confidence rules intact.
-    isolated_title = None
-    if len(titles) != 1:
-        crop = image.crop((353, y - 22, 355 + len(title) * 31, y + 22))
-        # Exhausted rows deliberately use grey text. Restore contrast only in
-        # this title crop; do not lower resource/count/cost confidence.
-        crop = ImageOps.autocontrast(crop.convert("L")).convert("RGB")
-        isolated_title = _crop_text(crop, (0, 0, crop.width, crop.height), re.escape(title))
-    if len(titles) != 1 and isolated_title is None:
+    y = hunt_rows(image, entries).get(title)
+    if y is None:
         raise ValueError("hunt title/top layout not verified")
-    targets = [text for x, cy, text, score in entries if 300 <= x <= 780 and y + 30 <= cy <= y + 75
-               and score >= .90 and re.fullmatch(target_pattern, text)]
-    if len(targets) != 1:
+    target_box = (300, y + 30, 780, y + 75)
+    targets = [text for x, cy, text, score in entries if target_box[0] <= x <= target_box[2]
+               and target_box[1] <= cy <= target_box[3] and score >= .90 and re.fullmatch(target_pattern, text)]
+    reread = _field(image, entries, target_pattern, target_box) if not targets else None
+    if len(targets) > 1 or (not targets and reread is None):
         raise ValueError("existing unlocked target not verified; never change/unlock it")
-    count = _one(entries, r"(0|[1-9]\d?)次", (1550, y - 25, 1690, y + 25))
-    action = _one(entries, r"狩猎|完成", (2070, y + 25, 2165, y + 65))
+    count = _field(image, entries, r"(0|[1-9]\d?)次", (1550, y - 25, 1690, y + 25))
+    action = _field(image, entries, r"狩猎|完成", (2070, y + 25, 2165, y + 65))
     if count is None or action is None:
         raise ValueError("complete hunt count/action missing")
     for label, x in (("MIN", 1305), ("MAX", 1935)):
-        if not _one(entries, label, (x - 65, y + 30, x + 65, y + 75)):
+        if not _field(image, entries, label, (x - 65, y + 30, x + 65, y + 75)):
             raise ValueError("quantity controls not verified")
     quantity = int(count.group(1))
     balance = resource_values(details)[resource]
     cost = _one(entries, r"0|[1-9]\d{0,2}", (2080, y - 10, 2165, y + 25))
-    result = dict(item=item, target=re.sub(r"[·>▶▸，,]", "", targets[0]), count=quantity, balance=balance,
-                  capacity=capacity, resource=resource, maximum=balance // 6,
+    target = targets[0] if targets else reread.group()
+    result = dict(item=item, target=re.sub(r"[·>▶▸，,]", "", target), count=quantity, balance=balance,
+                  capacity=int(details["resources"][resource].split("/")[1]), resource=resource, maximum=balance // 6,
                   max_point=(1935, y + 54), point=(2117, y + 28), cost=int(cost.group()) if cost else None)
     if balance < 6:
-        if quantity != 0:
-            raise ValueError("exhausted resource but nonzero quantity")
+        if quantity != 0 or action.group() != "完成":
+            raise ValueError("exhausted resource but completed row is unverified")
         return {**result, "status": "exhausted"}
     if quantity == 0:
         return {**result, "status": "unselected"}
     if (action.group() != "狩猎" or cost is None or int(cost.group()) != quantity * 6
-            or int(cost.group()) > balance or quantity > capacity // 6):
+            or int(cost.group()) > balance or quantity > max(capacities) // 6):
         raise ValueError("cost/count exceeds verified free resource; no input")
     with Image.open(Path(__file__).parent / f"assets/settlement-{icon}-icon.png") as source:
         template = np.asarray(source.convert("RGB"))
@@ -105,8 +103,8 @@ def sample_hunt(hwnd, logger, item, label):
 
 def verify_free_max(first, second):
     """Selection is not spending authorization until two identical free readings."""
-    fields = ("item", "target", "count", "balance", "resource", "maximum", "cost", "status")
-    if (resource_values(first[1]) != resource_values(second[1])
+    fields = ("item", "target", "count", "balance", "resource", "capacity", "maximum", "cost", "status", "point")
+    if (first[1]["resources"] != second[1]["resources"]
             or any(first[2].get(key) != second[2].get(key) for key in fields)):
         raise RuntimeError("hunt source changed; no consumption")
     row = second[2]
@@ -140,6 +138,8 @@ def reconcile_pending_hunt(hwnd, logger, item, day):
     for index in (1, 2):
         _, details, after, screenshot = sample_hunt(hwnd, logger, item, f"{item}-reconcile-{index}")
         if (resource_values(details) != tuple(expected) or after["target"] != before["target"]
+                or any(a.split("/")[-1] != b.split("/")[-1] for a, b in
+                       zip(before_details["resources"][1:], details["resources"][1:]))
                 or after["status"] != "exhausted"):
             raise RuntimeError("pending result not reconciled; never replay")
         post.append(screenshot)
@@ -163,7 +163,8 @@ def run_hunt_item(hwnd, logger, item, day):
     initial = sample_hunt(hwnd, logger, item, item + "-initial")
     if initial[2]["status"] == "exhausted":
         second = sample_hunt(hwnd, logger, item, item + "-exhausted-2")
-        if resource_values(initial[1]) != resource_values(second[1]) or second[2]["status"] != "exhausted":
+        if (initial[1]["resources"] != second[1]["resources"] or second[2]["status"] != "exhausted"
+                or initial[2].get("target") != second[2].get("target")):
             raise RuntimeError("exhausted balance changed; no input")
         return False
     _click(hwnd, initial[0], initial[2]["max_point"], "set_free_max_" + item, logger)
@@ -173,7 +174,8 @@ def run_hunt_item(hwnd, logger, item, day):
     verify_free_max(first, second)
     image, details, row, screenshot = second
     before = resource_values(details)
-    if before != resource_values(initial[1]):
+    if (details["resources"] != initial[1]["resources"] or row["target"] != initial[2]["target"]
+            or row["point"] != initial[2]["point"]):
         raise RuntimeError("resources changed while selecting quantity; no input")
     if game_day_key() != day:
         raise RuntimeError("game day changed; no input")
@@ -181,6 +183,7 @@ def run_hunt_item(hwnd, logger, item, day):
     expected[row["resource"]] -= row["cost"]
     record = dict(version=1, game_day=day, item=item, status="action_pending", before=screenshot,
                   resources=before, expected_resources=expected, row=row,
+                  resource_counters=details["resources"],
                   reserved_at=datetime.now(GAME_ZONE).isoformat(), log_root=str(logger.root.resolve()))
     _write_record(path, record, reserve=True)
     if game_day_key() != day:
@@ -195,7 +198,9 @@ def run_hunt_item(hwnd, logger, item, day):
     post = []
     for index in (1, 2):
         _, after, changed, capture = sample_hunt(hwnd, logger, item, f"{item}-post-{index}")
-        if tuple(expected) != resource_values(after) or changed["target"] != row["target"]:
+        if (tuple(expected) != resource_values(after) or changed["target"] != row["target"]
+                or any(a.split("/")[-1] != b.split("/")[-1] for a, b in
+                       zip(details["resources"][1:], after["resources"][1:]))):
             raise RuntimeError("hunt resource delta or target changed; pending, no replay")
         if changed["status"] != "exhausted":
             raise RuntimeError("free MAX did not exhaust available complete runs; pending, no replay")
@@ -210,16 +215,23 @@ def run_settlement_hunts(*, dry_run, log_root):
     logger.event(action="start", flow="settlement_hunts", dry_run=dry_run)
     try:
         day = game_day_key()
+        batch = _load_record(STATE_ROOT / day / "batch.json", day, "batch")
+        if batch and batch["status"] == "action_pending":
+            from settlement_batch import run_settlement_batch
+            ok, reason = run_settlement_batch(dry_run=dry_run, log_root=logger.root / "batch-receipt")
+            if not ok or dry_run:
+                return ok, reason
         if any(batch_covers(item) for item in HUNTS):
             from settlement_batch import run_settlement_batch
             return run_settlement_batch(dry_run=dry_run, log_root=logger.root / "batch-receipt")
         pending = []
         for path in STATE_ROOT.glob("*/*.json"):
             if path.stem in HUNTS:
+                require_receipt_day(path.parent.name, day)
+                if path.parent.name != day:
+                    continue
                 record = json.loads(path.read_text(encoding="utf-8"))
                 if record.get("status") != "completed":
-                    if path.parent.name != day or record.get("status") != "action_pending":
-                        raise RuntimeError("unresolved hunt intent; read-only accounting required: " + str(path))
                     pending.append(path.stem)
         hwnd = find_game_window()
         if not hwnd:
@@ -227,7 +239,10 @@ def run_settlement_hunts(*, dry_run, log_root):
         if pending and dry_run:
             raise RuntimeError("pending hunt requires accounting; dry-run makes no journal changes")
         for item in pending:
-            reconcile_pending_hunt(hwnd, logger, item, day)
+            try:
+                reconcile_pending_hunt(hwnd, logger, item, day)
+            except (OSError, KeyError) as exc:
+                raise ReceiptBlocked(f"original hunt accounting evidence unavailable for {day}/{item}: {exc}") from exc
         _open(hwnd, logger, dry_run)
         if dry_run:
             return True, "dry-run free hunts; no input or journal"
@@ -238,12 +253,11 @@ def run_settlement_hunts(*, dry_run, log_root):
         for index in (1, 2):
             image, details, row, _ = sample_hunt(hwnd, logger, "hunting_ground", f"rice-route-recheck-{index}")
             readings.append(resource_values(details))
-            for title, y in (("哥布林遗迹", 304), ("史莱姆王国", 448)):
-                if not _one(details["texts"], title, (340, y - 25, 530, y + 25)):
-                    raise RuntimeError("gold/slime audit title unverified")
+            if not hunt_rows(image, details["texts"]):
+                raise RuntimeError("gold/slime audit title unverified")
         if readings[0] != readings[1] or readings[-1][1] >= 6:
             raise RuntimeError("remaining free rice requires separate review; no route consumption")
-        logger.event(action="route_rice_readonly", free_rice=readings[-1][1], capacity=180,
+        logger.event(action="route_rice_readonly", free_rice=readings[-1][1], capacity=row["capacity"],
                      reason="insufficient free rice for another 6-cost run; no gold/slime input")
         cave = run_hunt_item(hwnd, logger, "crystal_cave", day)
         image = safe_capture_client(hwnd, logger=logger)

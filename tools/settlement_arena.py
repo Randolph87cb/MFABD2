@@ -12,6 +12,9 @@ from chapter_collection import _entries, _one, _crop_text, _write_record, game_d
 from daily_settlement import _open, _click, _wait, _page, recognize_settlement_page
 from free_gacha import RunLogger, safe_capture_client, classify_state
 from open_game import find_game_window
+from receipt_scope import ReceiptBlocked, require_receipt_day
+
+WINE_CAP = 40
 from reward_flow import prepare_actionable_home
 
 STATE_ROOT = Path(__file__).resolve().parents[1] / "state/settlement_arena"
@@ -58,7 +61,7 @@ def read_dialog(image):
 def read_lobby(image):
     if classify_state(image)[0] != "arena_lobby":
         raise ValueError("arena lobby unverified")
-    wine = _crop_text(image, (985, 42, 1077, 95), r"(0|[1-9]\d?)/40")
+    wine = _crop_text(image, (985, 42, 1077, 95), rf"(0|[1-9]\d?)/{WINE_CAP}")
     tokens = _crop_text(image, (1245, 42, 1370, 95), r"0|[1-9]\d{0,2}(?:,\d{3})*")
     if not wine or not tokens:
         raise ValueError("complete arena lobby currency missing")
@@ -83,24 +86,42 @@ def verify_source(first, second):
 
 
 def _load(day):
-    current = None
-    for path in STATE_ROOT.glob("*.json"):
+    path = STATE_ROOT / (day + ".json")
+    if path.exists():
         value = json.loads(path.read_text(encoding="utf-8"))
         if value.get("version") != 1 or value.get("game_day") != path.stem or value.get("status") != "completed":
             source = value.get("source")
             missing_source = (f"; missing_source_file={source}"
                               if isinstance(source, str) and source and not Path(source).is_file() else "")
             missing = [key for key in ("result", "post", "home_screenshot") if not value.get(key)]
-            raise RuntimeError("arena input pending/invalid; read-only accounting required, never replay; "
+            raise ReceiptBlocked("arena input pending/invalid; read-only accounting required, never replay; "
                                f"journal={path}; day={value.get('game_day')}; status={value.get('status')}; "
                                f"reserved_at={value.get('reserved_at')}; current_day={day}; "
                                f"missing_evidence={missing}{missing_source}")
         files = [value.get("result", ""), value.get("home_screenshot", ""), *value.get("post", [])]
         if len(value.get("post", [])) != 2 or not all(Path(p).is_file() for p in files):
-            raise RuntimeError("arena completion evidence missing")
+            raise ReceiptBlocked(f"arena completion evidence missing: {path}")
+        return value
+    return None
+
+
+def _prior_wine_baseline(day):
+    for path in sorted(STATE_ROOT.glob("*.json"), reverse=True):
+        require_receipt_day(path.stem, day)
         if path.stem == day:
-            current = value
-    return current
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("version") != 1 or record.get("game_day") != path.stem:
+            raise ReceiptBlocked(f"invalid arena ledger identity: {path}")
+        if record.get("status") == "completed":
+            if (len(record.get("post", [])) == 2 and all(
+                    Path(p).is_file() for p in [record.get("result", ""), record.get("home_screenshot", ""), *record["post"]])):
+                return None
+        wine = (record.get("before") or {}).get("wine")
+        if type(wine) is not int or wine < 1:
+            raise ReceiptBlocked(f"missing arena baseline: {path}")
+        return path, wine
+    return None
 
 
 def _enter(hwnd, logger, dry_run):
@@ -131,6 +152,7 @@ def run_settlement_arena(*, dry_run, log_root):
         day = game_day_key()
         if _load(day):
             return True, "skipped:one free Mirror Wars battle already verified today"
+        baseline = _prior_wine_baseline(day)
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
@@ -144,6 +166,13 @@ def run_settlement_arena(*, dry_run, log_root):
         if before["wine"] == 0:
             return_arena_home(hwnd, image, logger)
             return True, "skipped:free arena wine exhausted; returned home"
+        if baseline:
+            journal, prior_wine = baseline
+            logger.event(action="arena_free_wine_scope", earlier_journal=str(journal),
+                         earlier_wine=prior_wine, current_wine=before["wine"], game_day=day)
+            if before["wine"] != WINE_CAP and before["wine"] <= prior_wine:
+                return_arena_home(hwnd, image, logger)
+                raise ReceiptBlocked(f"arena wine neither full nor replenished: {before['wine']} <= {prior_wine}; {journal}")
         from daily_arena import enter_battle_prep, open_auto_battle, wait_and_close_repeat_result, leave_arena_victory, confirm_optional_rank_change
         for operation, name in ((enter_battle_prep, "prepare"), (open_auto_battle, "dialog")):
             ok, reason = operation(dry_run=False, log_root=log_root / name)

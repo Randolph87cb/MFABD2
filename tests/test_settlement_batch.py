@@ -134,7 +134,8 @@ class BatchTests(unittest.TestCase):
                 self.assertTrue(b.run_settlement_batch(dry_run=False, log_root=root / "completed")[0])
                 click.assert_not_called(); opening.assert_not_called()
             pending = root / "state/2026-12-03/batch.json"; pending.parent.mkdir(parents=True)
-            pending.write_text(json.dumps({"status": "action_pending"}), encoding="utf-8")
+            pending.write_text(json.dumps(dict(version=1, game_day="2026-12-03", item="batch",
+                                               status="action_pending", fee=30)), encoding="utf-8")
             with patch.object(b, "STATE_ROOT", root / "state"), patch.object(b, "_open") as opening, patch.object(b, "_click") as click:
                 ok, reason = b.run_settlement_batch(dry_run=False, log_root=root / "pending")
                 self.assertFalse(ok); self.assertIn("unresolved", reason)
@@ -156,7 +157,7 @@ class BatchTests(unittest.TestCase):
                 if failure in ("post", "bottom-business"):
                     after_business["fishing_basket"].update(status="ready", seconds=4000)
                 if failure == "customer": after_business["regular_customers"]["status"] = "empty"
-                details = {"resources": ("1,236,063", "0/180", "0/60")}
+                details = {"resources": ("1,236,063", "0/180", "0/60"), "texts": []}
                 rows = {k: {"action": "完成", "y": 500 + 144 * i}
                         for i, k in enumerate(("costume", "gear", "content"))}
                 rows.update(counts=[0, 0, 0, 0], tasks={"ready": False, "y": 932})
@@ -186,13 +187,15 @@ class BatchTests(unittest.TestCase):
                 stack.enter_context(patch.object(b, "game_day_key", side_effect=["2026-12-04", "2026-12-04", "2026-12-05"] if failure == "day" else None, return_value="2026-12-04"))
                 stack.enter_context(patch.object(b, "find_game_window", return_value=1))
                 stack.enter_context(patch.object(b, "_open", return_value=(image, details)))
+                stack.enter_context(patch.object(b, "hunt_rows", return_value={"狩猎场": 160}))
                 sample = stack.enter_context(patch.object(b, "_sample", side_effect=samples))
                 leave = stack.enter_context(patch.object(b, "return_from_settlement", return_value=(True, "home")))
                 before = image, (191646, 121903163, 1236063), str(evidence)
                 potions = 1236062 if failure in ("home", "bottom-home") else 1236063
                 after = image, (191646, 121908143, potions), str(evidence)
                 stack.enter_context(patch.object(b, "_home", side_effect=[before, after, after]))
-                for name in ("_top", "_bottom"): stack.enter_context(patch.object(b, name))
+                stack.enter_context(patch.object(b, "_top", return_value=(image, details)))
+                stack.enter_context(patch.object(b, "_bottom"))
                 stack.enter_context(patch.object(b, "_no_hunts", side_effect=RuntimeError("hunts not exhausted") if failure == "prerequisite" else None))
                 stack.enter_context(patch.object(b, "verify_footer", side_effect=RuntimeError("unknown fee") if failure == "fee" else None))
                 stack.enter_context(patch.object(b, "_wait", side_effect=wait))
@@ -223,7 +226,9 @@ class BatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(s, "STATE_ROOT", Path(temporary) / "state"), \
                 patch.object(s, "batch_covers", side_effect=lambda item: item == "regular_customers"), \
                 patch.object(s, "_load_record", return_value=None), patch.object(s, "find_game_window", return_value=1), \
-                patch.object(s, "_open"), patch.object(s, "_claim_item", return_value=True) as claim, \
+                patch.object(s, "_open", return_value=(None, {"texts": []})), \
+                patch.object(s, "hunt_rows", return_value={"狩猎场": 160}), \
+                patch.object(s, "_claim_item", return_value=True) as claim, \
                 patch.object(s, "safe_capture_client", return_value=Image.new("RGB", (2304, 1296))), \
                 patch.object(s, "return_from_settlement", return_value=(True, "home")):
             self.assertTrue(s.run_settlement_business(dry_run=False, log_root=Path(temporary) / "partial")[0])

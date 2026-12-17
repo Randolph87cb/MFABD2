@@ -26,11 +26,10 @@ class RewardRepairTests(unittest.TestCase):
             self.assertEqual(activity._exchange_dialog(dialog, matches, details)[0], 95)
             for change in ({"token_exchange_batch": ["兑换10次"]}, {"paid_purchase": ["购买"]}):
                 self.assertIsNone(activity._exchange_dialog(dialog, {**matches, **change}, details))
-            for key in activity.EXCHANGE_DIALOG_KEYS:
-                for count in (0, 2):
-                    anchors = dict(details["anchors"])
-                    anchors[key] = anchors[key] * count
-                    self.assertIsNone(activity._exchange_dialog(dialog, matches, {"anchors": anchors}))
+            for name in ("兑换", "取消", "是否进行95次兑换？"):
+                other = [entry for entry in details["observations"]
+                         if activity._normalized_ui_text(entry["text"]) != name]
+                self.assertIsNone(activity._exchange_dialog(dialog, matches, {**details, "observations": other}))
 
             source = Image.new("RGB", dialog.size)
             def controls(frame):
@@ -50,7 +49,7 @@ class RewardRepairTests(unittest.TestCase):
                 click.assert_called_once()
                 self.assertEqual(click.call_args.kwargs["key"], "activity_token_cancel")
                 self.assertEqual(click.call_args.args[2],
-                                 activity.target_center(details["anchors"]["token_cancel"][0], dialog))
+                                 activity._exchange_dialog(dialog, matches, details)[2])
                 back.assert_called_once()
 
     def test_retained_pass_failure_is_source_task_page_and_not_claim_success(self):
