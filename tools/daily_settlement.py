@@ -10,9 +10,10 @@ from pathlib import Path
 
 import numpy as np
 
-from chapter_collection import _crop_text, _entries, _one, _write_record, game_day_key, GAME_ZONE
+from chapter_collection import _crop_text, _entries as _ocr_entries, _one, _write_record, game_day_key, GAME_ZONE
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
+from quick_hunt import _rice_ocr_engine
 from reward_flow import (_recognize_actionable_home, click_ratio_logged, navigate_from_home,
                          prepare_actionable_home, wait_for_recognition)
 
@@ -25,6 +26,12 @@ NUMBER = r"0|[1-9]\d{0,2}(?:,\d{3})*"
 # The displayed cap can change, and carried balances can exceed it.
 # Only settlement_hunt.resource_values validates capacities for spending.
 RESOURCE_COUNTER = r"(?:0|[1-9]\d{0,2})/[1-9]\d{0,2}"
+
+
+def _entries(image):
+    # The PC settlement UI is upright. Automatic rotation can invert a whole
+    # fraction even on an isolated crop. Keep the shared OCR engine unchanged.
+    return _ocr_entries(image, engine=_rice_ocr_engine())
 
 
 def _field(image, entries, pattern, box, *, crop_box=None):
@@ -69,8 +76,11 @@ def recognize_settlement_page(image):
             (NUMBER, (1480, 35, 1620, 90), (1480, 35, 1680, 90)),
             (RESOURCE_COUNTER, (1680, 35, 1810, 90), (1665, 35, 1840, 90)),
             (RESOURCE_COUNTER, (1860, 35, 1965, 90), (1833, 35, 1980, 90)))]
-        if not all(values) or not _one(entries, "持有物资", (1990, 30, 2140, 90)):
-            return "unknown", {**details, "error": "resource counters unverified"}
+        missing = [name for name, value in zip(("potion", "rice", "torch"), values) if value is None]
+        if not _one(entries, "持有物资", (1990, 30, 2140, 90)):
+            missing.append("持有物资")
+        if missing:
+            return "unknown", {**details, "error": "resource counters unverified", "missing_fields": missing}
         resources = tuple(value.group() for value in values)
         if title.group() == "挑战玩法":
             return "challenge", {**details, "resources": resources}
@@ -213,7 +223,10 @@ def _open(hwnd, logger, dry_run=False):
             raise RuntimeError("daily-settlement entry unverified")
     if not dry_run:
         entries = details["texts"]
-        if not _one(entries, "狩猎场", (340, 130, 450, 185)):
+        # A reordered first row needs no tab reset. This only suppresses
+        # navigation; the restaurant link and claim paths verify their own rows.
+        income = _title(entries, "restaurant_income")
+        if not _one(entries, "狩猎场", (340, 130, 450, 185)) and not (income and abs(income[1] - 160) <= 3):
             _click(hwnd, image, (209, 180), "daily_settlement_reset_tab", logger)
             image, details = _wait(hwnd, logger, "settlement-top", _page("daily"))
     return image, details
@@ -325,7 +338,7 @@ def recognize_business_reward(image):
     if image.size != (2304, 1296):
         return False, {}
     try:
-        entries = _entries(image)
+        entries = _ocr_entries(image)
         kinds = _one(entries, r"获得([1-9]\d?)种", (1050, 435, 1260, 480))
         ok = (kinds is not None and bool(_one(entries, "REWARD", (1070, 365, 1300, 430)))
               and bool(_one(entries, ".*点击画面即可返回。", (970, 1150, 1330, 1220))))

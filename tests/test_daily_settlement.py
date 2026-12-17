@@ -21,6 +21,30 @@ def frame(name):
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_upright_counters_survive_full_page_and_isolated_reread_without_reset(self):
+        with Image.open(FIXTURES / "settlement-upright-counters.png") as image, \
+                patch.object(s, "safe_capture_client", return_value=image), \
+                patch.object(s, "prepare_actionable_home", side_effect=AssertionError("already on settlement")), \
+                patch.object(s, "_click") as click:
+            _, details = s._open(1, None)
+            click.assert_not_called()
+            self.assertEqual(details["resources"], ("1,243,933", "0/90", "0/120"))
+            self.assertIsNotNone(s._one(details["texts"], "0/90", (1680, 35, 1810, 90)))
+            # A missing or merged field must be read from the original pixels,
+            # never repaired by reversing the misclassified text.
+            original = s._entries
+            merged = [entry for entry in details["texts"] if not (1680 <= entry[0] <= 1810 and entry[1] < 90)]
+            with patch.object(s, "_entries", side_effect=lambda frame:
+                              merged if frame.size == image.size else original(frame)):
+                state, reread = s.recognize_settlement_page(image)
+                self.assertEqual(state, "daily")
+                self.assertEqual(reread["resources"], details["resources"])
+                covered = image.copy()
+                covered.paste("black", (1665, 35, 1840, 90))
+                state, rejected = s.recognize_settlement_page(covered)
+                self.assertEqual(state, "unknown")
+                self.assertEqual(rejected["missing_fields"], ["rice"])
+
     def test_business_first_allows_stable_restaurant_link_only(self):
         with Image.open(FIXTURES / "settlement-business-first.png") as image:
             state, details = s.recognize_settlement_page(image)

@@ -47,8 +47,10 @@ def _write_record(path, record, *, reserve=False):
         target.replace(path)
 
 
-def _entries(image):
-    result = _ocr_engine()(np.asarray(image.convert("RGB")))
+def _entries(image, *, engine=None):
+    if engine is None:
+        engine = _ocr_engine()
+    result = engine(np.asarray(image.convert("RGB")))
     boxes = result.boxes if result.boxes is not None else ()
     texts = result.txts if result.txts is not None else ()
     scores = result.scores if result.scores is not None else ()
