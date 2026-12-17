@@ -21,6 +21,34 @@ def frame(name):
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_changed_caps_allow_navigation_and_restaurant_lookup_after_crop_reread(self):
+        image = frame("variable-caps")
+        state, details = s.recognize_settlement_page(image)
+        self.assertEqual(state, "daily", details.get("error"))
+        self.assertEqual(details["resources"], ("1,241,713", "180/90", "120/120"))
+        self.assertEqual(s.read_business_item(image, "restaurant_income", details)["seconds"], 86400)
+
+        # A merged header must be read from the full printed fields, including
+        # the leading digit of a three-digit torch balance.
+        merged = [entry for entry in details["texts"] if not (1650 < entry[0] < 1980 and entry[1] < 90)]
+        merged.append((1790, 58, "180/90120/120", .999))
+        original = s._entries
+        with patch.object(s, "_entries", side_effect=lambda im: merged if im.size == image.size else original(im)):
+            found, reread = s._page("daily")(image)
+        self.assertTrue(found, reread.get("error"))
+        self.assertEqual(reread["resources"], details["resources"])
+
+    def test_resource_counter_still_requires_one_complete_confident_fraction(self):
+        image = Image.new("RGB", (160, 55))
+        box = (0, 0, 160, 55)
+        reading = s._field(image, [(80, 25, "72/100", .95)], s.RESOURCE_COUNTER, box)
+        self.assertEqual(reading.group(), "72/100")
+        for text, score in (("72/100", .949), ("领取72/100", .99), ("72/", .99),
+                            ("72/0", .99), ("72/010", .99), ("72/100/2", .99)):
+            entries = [(80, 25, text, score)]
+            with self.subTest(text=text), patch.object(s, "_entries", return_value=entries):
+                self.assertIsNone(s._field(image, entries, s.RESOURCE_COUNTER, box))
+
     def test_native_rows_rewards_and_row_disappearance(self):
         for name, item, status in (
             ("top", "restaurant_income", "ready"),

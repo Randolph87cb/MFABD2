@@ -84,6 +84,17 @@ class DailyRecoveryTests(unittest.TestCase):
         self.assertEqual(second_calls, ["arena"] + rewards)
         self.assertEqual(third_calls, rewards)
 
+    def test_claims_recovery_failure_keeps_earlier_errors_and_stops_before_prayer(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(daily, "ensure_home", side_effect=[
+                    (True, "home"), (True, "home"), (False, "recovery stalled")]), \
+                patch.object(daily, "run_business_management", return_value=(False, "batch pending")), \
+                patch.object(daily, "run_restaurant_decor_recheck", return_value=(False, "entry unknown")), \
+                patch.object(daily, "run_plaza_prayer") as prayer:
+            with self.assertRaisesRegex(daily.DailyRunError, "batch pending.*entry unknown.*recovery stalled"):
+                daily._execute_daily_phase("daily_claims", master=MagicMock(), run_root=Path(directory))
+            prayer.assert_not_called()
+
     def test_stage_failure_preserves_technical_reason_for_summary_and_repair(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(daily.DailyRunError, "OCR merged balance with distant speech"):

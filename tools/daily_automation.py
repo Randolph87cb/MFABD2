@@ -1593,9 +1593,13 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
             ("plaza_prayer", run_plaza_prayer, "04-plaza-prayer"),
         ):
             if needs_recovery:
-                _require_phase(master, "prepare_home",
-                               lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
-                               log_root=log_root / f"{directory}-recovery")
+                try:
+                    _require_phase(master, "prepare_home",
+                                   lambda *, log_root: ensure_home(timeout=120.0, log_root=log_root),
+                                   log_root=log_root / f"{directory}-recovery")
+                except DailyRunError as exc:
+                    failures.append(str(exc))
+                    break
             try:
                 reasons.append(_require_phase(
                     master, stage,

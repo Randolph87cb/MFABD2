@@ -56,6 +56,12 @@ class HuntTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capacity"):
             s.resource_values({"resources": ("1", "181/180", "60/60")})
 
+    def test_navigation_counters_cannot_change_verified_hunt_or_batch_limits(self):
+        for rice, torch in (("180/90", "120/120"), ("0/90", "0/60"), ("0/180", "0/120"),
+                            ("60/90", "60/60"), ("180/180", "61/60")):
+            with self.subTest(rice=rice, torch=torch), self.assertRaisesRegex(ValueError, "capacity"):
+                s.resource_values({"resources": ("1", rice, torch)})
+
     def test_one_dispatch_exact_deduction_and_unresolved_failure_never_retries(self):
         image = Image.new("RGB", (2304, 1296), "white")
         base = dict(item="hunting_ground", target="verified", count=30, cost=180, balance=180,

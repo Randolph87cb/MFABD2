@@ -20,12 +20,20 @@ HUNTS = {"hunting_ground": ("狩猎场", 160, 1, 180, r"1\.野猪洞穴[·>▶�
          "crystal_cave": ("圣石洞穴", 592, 2, 60, r"[火水风光暗]之洞穴[·>▶▸]?极难", "torch")}
 
 
+def _free_balance(counter, item):
+    # MAX and batch accounting require verified caps even at zero balance.
+    capacity = HUNTS[item][3]
+    amount, _, limit = counter.partition("/")
+    balance = int(amount)
+    if limit != str(capacity) or not 0 <= balance <= capacity:
+        raise ValueError(f"{item} free resource outside verified capacity: {counter}")
+    return balance
+
+
 def resource_values(details):
     potion, rice, torch = details["resources"]
-    result = (int(potion.replace(",", "")), int(rice.split("/")[0]), int(torch.split("/")[0]))
-    if not 0 <= result[1] <= 180 or not 0 <= result[2] <= 60:
-        raise ValueError("free resource balance exceeds verified capacity")
-    return result
+    return (int(potion.replace(",", "")), _free_balance(rice, "hunting_ground"),
+            _free_balance(torch, "crystal_cave"))
 
 
 def read_hunt(image, item, details):

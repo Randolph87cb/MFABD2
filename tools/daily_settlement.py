@@ -22,6 +22,9 @@ ITEMS = ("restaurant_income", "regular_customers", "fishing_basket")
 TITLES = {"restaurant_income": r"Lv\.30餐馆营业额现状",
           "regular_customers": "格鲁菲餐厅", "fishing_basket": r"Lv\.3渔笼收获情况"}
 NUMBER = r"0|[1-9]\d{0,2}(?:,\d{3})*"
+# The displayed cap can change, and carried balances can exceed it.
+# Only settlement_hunt.resource_values validates capacities for spending.
+RESOURCE_COUNTER = r"(?:0|[1-9]\d{0,2})/[1-9]\d{0,2}"
 
 
 def _field(image, entries, pattern, box, *, crop_box=None):
@@ -64,8 +67,8 @@ def recognize_settlement_page(image):
         # recognized currency glyph still fails the unique numeric-field rule.
         values = [_field(image, entries, pattern, box, crop_box=crop) for pattern, box, crop in (
             (NUMBER, (1480, 35, 1620, 90), (1480, 35, 1680, 90)),
-            (r"\d{1,3}/180", (1680, 35, 1810, 90), (1680, 35, 1840, 90)),
-            (r"\d{1,2}/60", (1860, 35, 1965, 90), (1840, 35, 1980, 90)))]
+            (RESOURCE_COUNTER, (1680, 35, 1810, 90), (1665, 35, 1840, 90)),
+            (RESOURCE_COUNTER, (1860, 35, 1965, 90), (1833, 35, 1980, 90)))]
         if not all(values) or not _one(entries, "持有物资", (1990, 30, 2140, 90)):
             return "unknown", {**details, "error": "resource counters unverified"}
         resources = tuple(value.group() for value in values)
