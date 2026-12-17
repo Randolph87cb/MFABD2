@@ -19,6 +19,40 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class RewardRepairTests(unittest.TestCase):
+    def test_dark_exchange_recovery_only_cancels_then_requires_home(self):
+        with Image.open(FIXTURES / "activity-exchange-confirmation.png") as dialog:
+            self.assertEqual(daily.classify_state(dialog)[0], "loading")
+            matches, details = activity.recognize_activity_controls(dialog)
+            self.assertEqual(activity._exchange_dialog(dialog, matches, details)[0], 95)
+            for change in ({"token_exchange_batch": ["兑换10次"]}, {"paid_purchase": ["购买"]}):
+                self.assertIsNone(activity._exchange_dialog(dialog, {**matches, **change}, details))
+            for key in activity.EXCHANGE_DIALOG_KEYS:
+                for count in (0, 2):
+                    anchors = dict(details["anchors"])
+                    anchors[key] = anchors[key] * count
+                    self.assertIsNone(activity._exchange_dialog(dialog, matches, {"anchors": anchors}))
+
+            source = Image.new("RGB", dialog.size)
+            def controls(frame):
+                if frame is source:
+                    return {"token_exchange": ["兑换1次"], "token_exchange_batch": ["兑换95次"]}, {}
+                return matches, details
+
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch("open_game.find_game_window", return_value=1), \
+                    patch.object(daily, "safe_capture_client", return_value=dialog), \
+                    patch.object(activity, "safe_capture_client", side_effect=[dialog, source]), \
+                    patch.object(activity, "recognize_activity_controls", side_effect=controls), \
+                    patch.object(activity, "_is_activity_page", return_value=(True, {})), \
+                    patch.object(activity, "_click_ratio_logged") as click, \
+                    patch.object(daily, "return_from_activity", return_value=(False, "home missing")) as back:
+                self.assertEqual(daily.ensure_home(timeout=60, log_root=Path(directory)), (False, "home missing"))
+                click.assert_called_once()
+                self.assertEqual(click.call_args.kwargs["key"], "activity_token_cancel")
+                self.assertEqual(click.call_args.args[2],
+                                 activity.target_center(details["anchors"]["token_cancel"][0], dialog))
+                back.assert_called_once()
+
     def test_retained_pass_failure_is_source_task_page_and_not_claim_success(self):
         with Image.open(FIXTURES / "pass-task-claim-unchanged-2304x1296.png") as image:
             self.assertTrue(passes._confirm_pass_reward_page(image)[0])

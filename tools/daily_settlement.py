@@ -121,6 +121,10 @@ def read_business_item(image, item, details):
     entries = details["texts"]
     if not business_at_top(image, entries):
         raise ValueError("business list is not at verified top")
+    return _business_row(image, item, entries)
+
+
+def _business_row(image, item, entries):
     target = _title(entries, item)
     if target is None:
         # After claiming customers their entire row disappears. A complete,
@@ -240,6 +244,42 @@ def return_from_settlement(hwnd, image, *, logger):
         return False, str(exc)
 
 
+def _restaurant_link(hwnd, image, details, logger, label):
+    """Return only the restaurant link position, never a claimable row."""
+    entries = details.get("texts", [])
+    income = _title(entries, "restaurant_income")
+    if not income or business_at_top(image, entries):
+        return image, details, read_business_item(image, "restaurant_income", details)["title_y"]
+
+    # Completed hunts can move below the business rows. Verify the visible
+    # restaurant and its neighbour twice without changing receipt eligibility.
+    def position(frame, texts):
+        target = _title(texts, "restaurant_income")
+        if not target:
+            return None
+        for item in ("regular_customers", "fishing_basket"):
+            neighbour = _title(texts, item)
+            if neighbour and 138 <= neighbour[1] - target[1] <= 150:
+                row = _business_row(frame, "restaurant_income", texts)
+                return row["title_y"], item, round(neighbour[1])
+        return None
+
+    previous = position(image, entries)
+
+    def stable(frame):
+        nonlocal previous
+        state, fresh = recognize_settlement_page(frame)
+        same_source = state == "daily" and fresh["resources"] == details["resources"]
+        current = position(frame, fresh["texts"]) if same_source else None
+        ok = (current is not None and previous is not None and current[1] == previous[1]
+              and all(abs(current[i] - previous[i]) <= 3 for i in (0, 2)))
+        previous = current
+        return ok, {**fresh, "restaurant_link": current}
+
+    frame, fresh = _wait(hwnd, logger, label, stable)
+    return frame, fresh, fresh["restaurant_link"][0]
+
+
 def enter_settlement_restaurant(*, dry_run, log_root):
     logger = RunLogger(log_root, annotate_clicks=True)
     try:
@@ -249,14 +289,14 @@ def enter_settlement_restaurant(*, dry_run, log_root):
         image, details = _open(hwnd, logger, dry_run)
         if dry_run:
             return True, "dry-run restaurant navigation; no input"
-        row = read_business_item(image, "restaurant_income", details)
+        image, details, link_y = _restaurant_link(hwnd, image, details, logger, "restaurant-link")
         from restaurant_decor import recognize_decor_balance
         def destination(frame):
             reading, info = recognize_decor_balance(frame)
             return reading is not None, {**info, "reading": reading}
         resources = details["resources"]
         for attempt in range(2):
-            _click(hwnd, image, (666, row["title_y"]), "settlement_restaurant_arrow" + ("_recovery" if attempt else ""), logger)
+            _click(hwnd, image, (666, link_y), "settlement_restaurant_arrow" + ("_recovery" if attempt else ""), logger)
             try:
                 _wait(hwnd, logger, "settlement-restaurant", destination)
                 return True, "restaurant entered without claiming"
@@ -272,10 +312,10 @@ def enter_settlement_restaurant(*, dry_run, log_root):
                 state, fresh = recognize_settlement_page(image)
                 if state != "daily" or fresh["resources"] != resources:
                     raise RuntimeError("restaurant destination/source unverified; no retry")
-                changed = read_business_item(image, "restaurant_income", fresh)
-                if changed.get("title_y") != row["title_y"]:
+                image, fresh, changed_y = _restaurant_link(hwnd, image, fresh, logger, "restaurant-link-retry")
+                if abs(changed_y - link_y) > 3:
                     raise RuntimeError("restaurant row moved; no retry")
-                row = changed
+                link_y = changed_y
     except Exception as exc:
         logger.failure(str(exc))
         return False, str(exc)

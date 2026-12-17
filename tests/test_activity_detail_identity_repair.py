@@ -75,8 +75,17 @@ class ActivityDetailIdentityTests(unittest.TestCase):
         self.assertFalse(selection["identity_matched"])
         click.assert_called_once()
 
+    def test_selected_empty_pool_does_not_authorize_the_visible_batch_button(self):
+        with Image.open(FIXTURES / AFTER_REWARD) as image, patch.object(activity, "_click_ratio_logged") as click:
+            self.assertEqual(activity._exchange_remaining(image)[0], (0, 195))
+            ok, _, reason = activity._handle_activity("token_exchange", 123, image, logger=MagicMock(), dry_run=True)
+            self.assertFalse(ok)
+            self.assertTrue(reason.startswith("deferred:"))
+            click.assert_not_called()
+
     def test_next_exchange_uses_current_balance_and_ocr_button_after_selection(self):
-        with Image.open(FIXTURES / AFTER_REWARD) as image:
+        with Image.open(FIXTURES / "activity-exchange-available.png") as image:
+            self.assertEqual(activity._exchange_remaining(image)[0], (100, 195))
             badge = activity._visible_activity_badges(activity.find_red_exclamation_badges(
                 image, activity.ACTIVITY_LIST_BADGE_REGION))[0]
             self.assertTrue(self.select_same_detail(image, badge)[0])

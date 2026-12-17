@@ -561,18 +561,21 @@ class ActivitySettlementTests(unittest.TestCase):
         return_index.assert_called_once_with(123, reward, logger=logger, dry_run=False)
 
     def test_exchange_waits_for_ocr_confirmed_dialog_before_confirming(self) -> None:
-        image = Image.new("RGB", (1280, 720))
-        dialog = Image.new("RGB", (1280, 720))
+        fixtures = Path(__file__).parent / "fixtures/recognition"
+        image = Image.open(fixtures / "activity-exchange-available.png")
+        opening = Image.open(fixtures / "activity-exchange-opening.png")
+        dialog = Image.open(fixtures / "activity-exchange-confirmation.png")
+        self.addCleanup(image.close)
+        self.addCleanup(opening.close)
+        self.addCleanup(dialog.close)
         logger = MagicMock()
         with (
-            patch("activity_rewards._activity_token_balance", return_value=(10, {})),
-            patch("activity_rewards.click_ratio_logged"),
-            patch("activity_rewards.safe_capture_client", return_value=dialog),
+            patch("activity_rewards._click_ratio_logged") as click,
+            patch("activity_rewards.safe_capture_client", side_effect=[opening, dialog, dialog]) as capture,
+            patch("activity_rewards.time.sleep"),
+            patch("activity_rewards.time.monotonic", side_effect=[0, 10, 22]),
+            patch("activity_rewards.classify_state") as generic,
             patch("activity_rewards.recognize_reward_overlay_labels", return_value=(False, {})),
-            patch(
-                "activity_rewards.recognize_activity_controls",
-                return_value=({"token_confirm": ["确认"]}, {}),
-            ),
             patch("activity_rewards._return_to_activity_index") as return_index,
             patch(
                 "activity_rewards._click_then_return", return_value=(True, image, "confirmed")
@@ -583,6 +586,9 @@ class ActivitySettlementTests(unittest.TestCase):
             )
 
         self.assertTrue(ok, reason)
+        click.assert_called_once()
+        self.assertEqual(capture.call_count, 3)
+        generic.assert_not_called()
         return_index.assert_not_called()
         confirm.assert_called_once_with(
             123, dialog, activity_rewards.TOKEN_CONFIRM_POINT,

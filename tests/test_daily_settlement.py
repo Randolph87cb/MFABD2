@@ -21,6 +21,37 @@ def frame(name):
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_business_first_allows_stable_restaurant_link_only(self):
+        with Image.open(FIXTURES / "settlement-business-first.png") as image:
+            state, details = s.recognize_settlement_page(image)
+            self.assertEqual(state, "daily")
+            self.assertEqual(details["resources"], ("1,243,933", "0/90", "0/120"))
+            with self.assertRaisesRegex(ValueError, "verified top"):
+                s.read_business_item(image, "restaurant_income", details)
+
+            def wait(hwnd, logger, label, recognize):
+                if label == "settlement-restaurant":
+                    return image, {}
+                self.assertEqual(label, "restaurant-link")
+                incomplete = {**details, "texts": [entry for entry in details["texts"]
+                                                    if "渔笼" not in entry[2]]}
+                changed = {**details, "resources": ("1,243,932", "0/90", "0/120")}
+                with patch.object(s, "recognize_settlement_page", side_effect=[
+                        ("daily", sample) for sample in (incomplete, details, changed, details, details)]):
+                    for _ in range(4):
+                        self.assertFalse(recognize(image)[0])
+                    ok, fresh = recognize(image)
+                    self.assertTrue(ok)
+                    return image, fresh
+
+            with tempfile.TemporaryDirectory() as folder, patch.object(s, "find_game_window", return_value=1), \
+                    patch.object(s, "_open", return_value=(image, details)), \
+                    patch.object(s, "_wait", side_effect=wait), patch.object(s, "_click") as click:
+                ok, reason = s.enter_settlement_restaurant(dry_run=False, log_root=Path(folder))
+                self.assertTrue(ok, reason)
+                click.assert_called_once()
+                self.assertEqual(click.call_args.args[2:4], ((666, 160), "settlement_restaurant_arrow"))
+
     def test_changed_caps_allow_navigation_and_restaurant_lookup_after_crop_reread(self):
         image = frame("variable-caps")
         state, details = s.recognize_settlement_page(image)

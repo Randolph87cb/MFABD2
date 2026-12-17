@@ -154,6 +154,8 @@ MAX_ACTIVITY_SWIPES = 6
 MAX_ACTIVITY_ENTRY_CLICKS = 2
 MAX_ACTIVITY_REENTRIES = 3
 DICE_RUN_SETTLE_SECONDS = 15.0
+EXCHANGE_QUESTION = re.compile(r"是否进行([1-9]\d*)次兑换[？?]")
+EXCHANGE_DIALOG_KEYS = ("token_question", "token_cancel", "token_confirm")
 
 
 CONTROL_GROUPS: dict[str, dict[str, Any]] = {
@@ -164,6 +166,8 @@ CONTROL_GROUPS: dict[str, dict[str, Any]] = {
         "labels": ("兑换", "全部解锁"),
     },
     "token_confirm": {"region": TOKEN_CONFIRM_REGION, "labels": ("确认",)},
+    "token_cancel": {"labels": ("取消",)},
+    "token_question": {"labels": (), "pattern": EXCHANGE_QUESTION},
     "token_refresh": {"labels": ("即刻刷新",)},
     "dice_auto": {"region": DICE_AUTO_REGION, "labels": ("自动进行",)},
     "dice_switch_on": {
@@ -197,6 +201,8 @@ ACTION_CONTROL_GROUPS = {
     "activity_regular_claim_all": "regular_claim", "activity_puzzle_unlock_all": "puzzle_unlock",
     "activity_bingo_unlock_all": "bingo_unlock", "activity_free_roulette": "free_roulette",
     "activity_token_exchange": "token_exchange", "activity_token_exchange_batch": "token_exchange_batch",
+    "activity_token_exchange_1_balance_unreadable": "token_exchange",
+    "activity_token_cancel": "token_cancel",
     "activity_token_confirm": "token_confirm", "activity_clothing_claim_now": "clothing_claim_now",
     "activity_clothing_claim_button": "clothing_button", "activity_clothing_open": "clothing_claim_now",
     "activity_paid_free_open": "paid_free", "activity_paid_free_confirm": "paid_purchase",
@@ -232,12 +238,14 @@ def recognize_activity_controls(image: Image.Image) -> tuple[MatchMap, dict[str,
 
 
 def click_ratio_logged(hwnd, image, point, *, key, logger, **kwargs):
-    """Action keys never fall back to their legacy planned coordinates."""
+    """Use current OCR targets and return the actual action label for follow-up checks."""
     group = ACTION_CONTROL_GROUPS.get(key)
     if group:
         _matches, details = recognize_activity_controls(image)
         entry = unique_target(details.get("anchors", {}), group, image,
                               first=group == "clothing_button")
+        if group in {"token_exchange", "token_exchange_batch"} and _has_dialog_controls(_matches):
+            raise ValueError("exchange controls obscured by dialog")
         if key == "activity_paid_free_confirm" and not paid_confirmation_is_safe(_matches, details):
             raise ValueError("purchase target failed same-frame free-offer gate")
         if key == "activity_paid_free_open" and not paid_free_offer_is_safe(_matches, details):
@@ -250,7 +258,8 @@ def click_ratio_logged(hwnd, image, point, *, key, logger, **kwargs):
                 return
             point = toggle["point"]
         logger.event(action="ocr_action_target", key=key, text=entry["text"], box=entry["box"], point=point)
-    return _click_ratio_logged(hwnd, image, point, key=key, logger=logger, **kwargs)
+    _click_ratio_logged(hwnd, image, point, key=key, logger=logger, **kwargs)
+    return entry["text"] if group else None
 
 
 def classify_activity_from_matches(matches: MatchMap) -> str:
@@ -589,6 +598,7 @@ def _wait_for_image(
     label: str,
     predicate: Callable[[Image.Image], bool],
     timeout: float = STEP_TIMEOUT,
+    dialog_seen: Callable[[], bool] | None = None,
 ) -> tuple[bool, Image.Image]:
     started = time.monotonic()
     limit = started + MAX_NON_DOWNLOAD_WAIT
@@ -609,7 +619,13 @@ def _wait_for_image(
         if found:
             return True, image
         now = time.monotonic()
-        if classify_state(image)[0] in {"loading", "restaurant_loading"}:
+        # Once the exchange opens, its dark backdrop is not network loading.
+        # Reuse the predicate's observation instead of running OCR again.
+        loading = (not (dialog_seen and dialog_seen())
+                   and classify_state(image)[0] in {"loading", "restaurant_loading"})
+        if loading and dialog_seen is None and _is_activity_page(image)[0]:
+            loading = not _has_dialog_controls(recognize_activity_controls(image)[0])
+        if loading:
             deadline = min(now + timeout, limit)
         if now >= deadline:
             logger.event(action="wait_timeout", label=label, seconds=round(now - started),
@@ -739,6 +755,62 @@ def _click_then_return(
     return _return_to_activity_index(hwnd, current, logger=logger, dry_run=False)
 
 
+def _has_dialog_controls(matches):
+    return any(matches.get(k) for k in EXCHANGE_DIALOG_KEYS)
+
+
+def _exchange_dialog(image, matches, details):
+    """Identify one exchange question and its own two buttons, even over a dark backdrop."""
+    anchors = details.get("anchors", {})
+    if (any(len(anchors.get(k, [])) != 1 for k in EXCHANGE_DIALOG_KEYS)
+            or matches.get("paid_purchase") or matches.get("paid_free")
+            or matches.get("token_exchange", []).count("兑换") != 1
+            or not _is_activity_page(image)[0]):
+        return None
+    question, cancel, confirm = [anchors[k][0] for k in EXCHANGE_DIALOG_KEYS]
+    count = int(EXCHANGE_QUESTION.fullmatch(question["text"])[1])
+    label = "token_exchange" if count == 1 else "token_exchange_batch"
+    if (question["score"] < .95 or matches.get(label, []).count(f"兑换{count}次") != 1
+            or (count > 1 and len(matches[label]) != 1)):
+        return None
+    q, left, right = [target_center(e, image) for e in (question, cancel, confirm)]
+    if not (left[0] < q[0] < right[0] and q[1] < min(left[1], right[1])
+            and abs(left[1] - right[1]) <= .01):
+        return None
+    return count, left, right
+
+
+def _same_exchange_dialog(previous, current):
+    return (previous is not None and current is not None and previous[0] == current[0]
+            and np.allclose(previous[1:], current[1:], atol=.005, rtol=0))
+
+
+def recover_exchange_dialog(hwnd, image, *, logger):
+    """Only cancel a stable exchange. The caller still has to verify home."""
+    matches, details = recognize_activity_controls(image)
+    if not _has_dialog_controls(matches):
+        return None
+    first = _exchange_dialog(image, matches, details)
+    if first is None:
+        return False, "活动弹窗内容不明，未点击"
+    fresh = safe_capture_client(hwnd, logger=logger)
+    current = _exchange_dialog(fresh, *recognize_activity_controls(fresh))
+    path = logger.save_image(fresh, "exchange-recovery-check.png")
+    logger.event(action="exchange_recovery_check", first=first, current=current, screenshot=str(path))
+    if not _same_exchange_dialog(first, current):
+        return False, "兑换弹窗位置或内容变化，未点击"
+    click_ratio_logged(hwnd, fresh, current[1], key="activity_token_cancel", logger=logger)
+
+    def closed(frame):
+        controls, _ = recognize_activity_controls(frame)
+        return (_is_activity_page(frame)[0] and classify_activity_from_matches(controls) == "token_exchange"
+                and "兑换1次" in controls.get("token_exchange", [])
+                and not _has_dialog_controls(controls))
+
+    ok, _ = _wait_for_image(hwnd, logger=logger, label="exchange-cancelled", predicate=closed)
+    return (True, "兑换已取消") if ok else (False, "未确认返回活动兑换页")
+
+
 def _token_exchange_retry_allowed(
     before: Image.Image,
     after: Image.Image,
@@ -753,6 +825,7 @@ def _token_exchange_retry_allowed(
         balance is not None
         and retry_balance == balance
         and matches.get("page")
+        and not _has_dialog_controls(matches)
         and classify_activity_from_matches(matches) == "token_exchange"
         and matches.get("token_exchange_batch")
     ):
@@ -813,7 +886,7 @@ def _handle_token_exchange(
     if balance is None:
         logger.event(
             action="exchange_balance_fallback",
-            reason="顶部单个数字未识别，仅尝试固定位置的单次兑换按钮",
+            reason="顶部单个数字未识别，仅尝试文字定位的单次兑换按钮",
         )
         point = TOKEN_EXCHANGE_POINT
         key = "activity_token_exchange_1_balance_unreadable"
@@ -824,7 +897,7 @@ def _handle_token_exchange(
         key = "activity_token_exchange_batch"
     current = image
     for attempt in range(1, MAX_TOKEN_EXCHANGE_ATTEMPTS + 1):
-        click_ratio_logged(
+        source_label = click_ratio_logged(
             hwnd,
             current,
             point,
@@ -835,19 +908,35 @@ def _handle_token_exchange(
         if dry_run:
             return True, current, "dry-run planned token exchange and confirmation"
         # Bingo opens the reward overlay directly; other exchanges confirm first.
+        previous = None
+        saw_dialog = False
+
+        def arrived(candidate):
+            nonlocal previous, saw_dialog
+            if recognize_reward_overlay_labels(candidate)[0]:
+                return True
+            matches, info = recognize_activity_controls(candidate)
+            if _has_dialog_controls(matches):
+                saw_dialog = True
+            dialog = _exchange_dialog(candidate, matches, info)
+            stable = _same_exchange_dialog(previous, dialog)
+            previous = dialog
+            logger.event(action="exchange_dialog_check", dialog=dialog, stable=stable)
+            return (stable and source_label == f"兑换{dialog[0]}次"
+                    and (dialog[0] == 1 if balance is None else dialog[0] <= balance))
+
         changed, current = _wait_for_image(
             hwnd,
             logger=logger,
             label=f"activity-token-result-attempt-{attempt}",
-            predicate=lambda candidate: (
-                recognize_reward_overlay_labels(candidate)[0]
-                or bool(recognize_activity_controls(candidate)[0].get("token_confirm"))
-            ),
+            predicate=arrived,
+            timeout=2 * SETTLEMENT_TIMEOUT,
+            dialog_seen=lambda: saw_dialog,
         )
         if changed:
             break
         if (
-            attempt >= MAX_TOKEN_EXCHANGE_ATTEMPTS
+            saw_dialog or attempt >= MAX_TOKEN_EXCHANGE_ATTEMPTS
             or not _token_exchange_retry_allowed(image, current, balance, logger=logger)
         ):
             return False, current, "token exchange confirmation or reward settlement did not appear before timeout"

@@ -68,7 +68,8 @@ from weekly_cabin import run_weekly_cabin, run_weekly_cabin_second_like, run_wee
 from weekly_cabin import recognize_cabin_navigation, return_from_cabin  # noqa: E402
 from weekly_arcade import run_weekly_arcade  # noqa: E402
 from weekly_lastnight import run_weekly_lastnight  # noqa: E402
-from activity_rewards import recognize_activity_navigation, return_from_activity, run_activity_rewards  # noqa: E402
+from activity_rewards import (recognize_activity_navigation, recover_exchange_dialog,  # noqa: E402
+                              return_from_activity, run_activity_rewards)
 from mail_rewards import run_mail_rewards  # noqa: E402
 from pass_rewards import run_pass_rewards, _confirm_pass_reward_page, return_from_pass  # noqa: E402
 from task_rewards import run_task_rewards  # noqa: E402
@@ -1116,14 +1117,21 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 if not ok:
                     logger.failure(reason)
                 return ok, reason
+        # A dimmed activity confirmation can satisfy the generic loading heuristic.
+        if state in {"unknown", "blocking_ad_overlay", "home_overlay", "real_home", "loading"}:
             activity_found, activity_details = recognize_activity_navigation(image)
             if activity_found:
                 path = logger.save_image(image, f"step-{step:03d}-activity.png")
                 logger.event(action="activity_recovery", details=activity_details, screenshot=str(path))
-                ok, reason = return_from_activity(hwnd, logger=logger)
-                if not ok:
-                    logger.failure(reason)
-                return ok, reason
+                cancelled = recover_exchange_dialog(hwnd, image, logger=logger)
+                if cancelled is not None and not cancelled[0]:
+                    logger.failure(cancelled[1])
+                    return cancelled
+                if cancelled is not None or state != "loading":
+                    ok, reason = return_from_activity(hwnd, logger=logger)
+                    if not ok:
+                        logger.failure(reason)
+                    return ok, reason
         if state == "unknown":
             season_state, season_details = recognize_season_navigation(image)
             if season_state != "unknown":
