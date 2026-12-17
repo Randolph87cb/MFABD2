@@ -143,14 +143,21 @@ class RetainedRepairTests(unittest.TestCase):
             state = root / "journal"
             state.mkdir()
             path = state / "2026-12-05.json"
+            source = root / "old-source.png"
             content = json.dumps(dict(version=1, game_day="2026-12-05", status="action_pending",
+                                      source=str(source),
                                       reserved_at="2026-12-05T12:13:17+08:00"))
             path.write_text(content, encoding="utf-8")
             with patch.object(arena, "STATE_ROOT", state), \
                     patch.object(arena, "game_day_key", return_value="2026-12-06"), \
                     patch.object(arena, "find_game_window") as window, patch.object(arena, "_click") as click:
                 ok, reason = arena.run_settlement_arena(dry_run=False, log_root=root / "logs")
+                Image.new("RGB", (10, 10)).save(source)
+                retry_ok, with_source = arena.run_settlement_arena(dry_run=False, log_root=root / "retry")
             self.assertFalse(ok)
+            self.assertFalse(retry_ok)
+            self.assertIn("current_day=2026-12-06", reason)
+            self.assertEqual(reason, with_source + f"; missing_source_file={source}")
             self.assertIn("day=2026-12-05", reason)
             self.assertIn("missing_evidence=['result', 'post', 'home_screenshot']", reason)
             self.assertIn(str(path), reason)

@@ -319,6 +319,23 @@ def _load_record(path, day, item):
     return record
 
 
+def unresolved_settlement_reason(path, record, day):
+    """Report the same batch blocker at the owner and its component entries."""
+    batch = path.name == "batch.json"
+    kind = "batch" if batch else "settlement"
+    reason = "read-only accounting required"
+    if batch and path.parent.name != day:
+        reason = "cross-day batch accounting unavailable"
+    context = (f"{kind} input unresolved; {reason}, never replay; "
+               f"journal={path}; day={record.get('game_day')}; status={record.get('status')}; "
+               f"reserved_at={record.get('reserved_at')}; current_day={day}")
+    if batch and record.get("mode") == "zero_price_claims":
+        # Partial samples can exist in the logs before the final journal write.
+        absent = [key for key in ("reward", "post_business", "post", "home") if not record.get(key)]
+        context += f"; reward_kinds={record.get('reward_kinds')}; absent_from_journal={absent}"
+    return context
+
+
 def batch_covers(item):
     """All settlement executors share unresolved-batch and coverage gates."""
     day = game_day_key()
@@ -326,9 +343,7 @@ def batch_covers(item):
     for path in STATE_ROOT.glob("*/batch.json"):
         record = _load_record(path, path.parent.name, "batch")
         if record["status"] != "completed":
-            raise RuntimeError("batch input unresolved; read-only accounting required, never replay; "
-                               f"journal={path}; day={record.get('game_day')}; status={record.get('status')}; "
-                               f"reserved_at={record.get('reserved_at')}; current_day={day}")
+            raise RuntimeError(unresolved_settlement_reason(path, record, day))
         if path.parent.name == day:
             current = record
     return bool(current and item in current.get("coverage", []))

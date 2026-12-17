@@ -87,10 +87,14 @@ def _load(day):
     for path in STATE_ROOT.glob("*.json"):
         value = json.loads(path.read_text(encoding="utf-8"))
         if value.get("version") != 1 or value.get("game_day") != path.stem or value.get("status") != "completed":
+            source = value.get("source")
+            missing_source = (f"; missing_source_file={source}"
+                              if isinstance(source, str) and source and not Path(source).is_file() else "")
+            missing = [key for key in ("result", "post", "home_screenshot") if not value.get(key)]
             raise RuntimeError("arena input pending/invalid; read-only accounting required, never replay; "
                                f"journal={path}; day={value.get('game_day')}; status={value.get('status')}; "
-                               f"reserved_at={value.get('reserved_at')}; "
-                               f"missing_evidence={[key for key in ('result', 'post', 'home_screenshot') if not value.get(key)]}")
+                               f"reserved_at={value.get('reserved_at')}; current_day={day}; "
+                               f"missing_evidence={missing}{missing_source}")
         files = [value.get("result", ""), value.get("home_screenshot", ""), *value.get("post", [])]
         if len(value.get("post", [])) != 2 or not all(Path(p).is_file() for p in files):
             raise RuntimeError("arena completion evidence missing")

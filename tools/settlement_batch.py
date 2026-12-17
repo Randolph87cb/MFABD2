@@ -12,7 +12,8 @@ from PIL import Image, ImageOps
 from chapter_collection import _one, _crop_text, _entries, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _load_record, _open, _page, _wait,
                               recognize_settlement_page, recognize_business_reward, return_from_settlement,
-                              same_business_source, free_hand_errors, business_at_top, TITLES, _field)
+                              same_business_source, free_hand_errors, business_at_top, TITLES, _field,
+                              unresolved_settlement_reason)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
@@ -483,9 +484,7 @@ def run_settlement_batch(*, dry_run, log_root):
             prior = json.loads(path.read_text(encoding="utf-8"))
             if (prior.get("status") != "completed"
                     and path != STATE_ROOT / day / "batch.json"):
-                raise RuntimeError("settlement input unresolved; read-only accounting required, never replay; "
-                                   f"journal={path}; day={prior.get('game_day')}; status={prior.get('status')}; "
-                                   f"reserved_at={prior.get('reserved_at')}; current_day={day}")
+                raise RuntimeError(unresolved_settlement_reason(path, prior, day))
         receipt = batch_receipt(day)
         if receipt and receipt["status"] == "action_pending":
             _pending_sources(receipt, day)

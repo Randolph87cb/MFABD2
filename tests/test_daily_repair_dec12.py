@@ -128,12 +128,26 @@ class FullRestaurantTests(unittest.TestCase):
 
 
 class HistoricalGateTests(unittest.TestCase):
+    def test_same_day_component_waits_for_accounting_even_before_reward_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            day = "2026-12-11"
+            path = root / day / "batch.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps(dict(version=1, item="batch", game_day=day,
+                                            status="action_pending", mode="zero_price_claims")), encoding="utf-8")
+            with patch.object(settlement, "STATE_ROOT", root), patch.object(settlement, "game_day_key", return_value=day):
+                with self.assertRaisesRegex(RuntimeError, "read-only accounting required, never replay") as error:
+                    settlement.batch_covers("free_gacha")
+            self.assertIn("absent_from_journal=['reward', 'post_business', 'post', 'home']", str(error.exception))
+
     def test_old_batch_still_blocks_all_owners_with_traceable_journal_and_no_input(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             path = root / "state/2026-12-11/batch.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(dict(version=1, item="batch", game_day="2026-12-11",
+                                            mode="zero_price_claims", reward="reward.png", reward_kinds=12,
                                             status="action_pending", reserved_at="2026-12-11T08:36:33+08:00")), encoding="utf-8")
             original = path.read_bytes()
             with patch.object(settlement, "STATE_ROOT", root / "state"), \
@@ -142,15 +156,17 @@ class HistoricalGateTests(unittest.TestCase):
                     patch.object(batch, "game_day_key", return_value="2026-12-12"), \
                     patch.object(batch, "find_game_window") as window, \
                     patch.object(batch, "_click") as click:
+                ok, reason = batch.run_settlement_batch(dry_run=False, log_root=root / "logs")
+                self.assertFalse(ok)
+                self.assertIn("cross-day batch accounting unavailable", reason)
+                self.assertIn("reward_kinds=12; absent_from_journal=['post_business', 'post', 'home']", reason)
+                self.assertIn("day=2026-12-11", reason)
                 for item in ("hunting_ground", "free_gacha", "restaurant_income", "plaza_prayer"):
                     with self.assertRaisesRegex(RuntimeError, "never replay") as error:
                         settlement.batch_covers(item)
+                    self.assertEqual(str(error.exception), reason)
                     self.assertIn(str(path), str(error.exception))
                     self.assertIn("current_day=2026-12-12", str(error.exception))
-                ok, reason = batch.run_settlement_batch(dry_run=False, log_root=root / "logs")
-                self.assertFalse(ok)
-                self.assertIn(str(path), reason)
-                self.assertIn("day=2026-12-11", reason)
                 window.assert_not_called()
                 click.assert_not_called()
             self.assertEqual(path.read_bytes(), original)
