@@ -1299,6 +1299,13 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             verify = lambda next_state, next_image: overlay_transition_succeeded(
                 overlay_before, next_state, next_image,
             )
+        elif state == "reward_overlay":
+            # The generic classifier does not own settlement pages. The next
+            # loop rechecks the destination before using its back control.
+            verify = lambda next_state, frame: (
+                next_state in expected or next_state == "real_home"
+                or recognize_settlement_page(frame)[0] in {"daily", "challenge"}
+            )
         else:
             verify = lambda next_state, _image, accepted=expected: next_state in accepted
 

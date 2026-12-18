@@ -14,7 +14,7 @@ from daily_settlement import (STATE_ROOT, ITEMS, read_business_item, _click, _lo
                               _customer_neighbors, _locked_list_end, _sample as _sample_business, _show_customers,
                               recognize_settlement_page, recognize_business_reward, return_from_settlement,
                               same_business_source, free_hand_errors, business_at_top, TITLES, _field,
-                              unresolved_settlement_reason, check_batch_scope, hunt_rows)
+                              unresolved_settlement_reason, check_batch_scope, hunt_rows, compact_hunt_rows)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
 from reward_flow import _recognize_actionable_home, swipe_ratio_logged
@@ -569,7 +569,7 @@ def run_settlement_batch(*, dry_run, log_root):
         home_image, balances, home_path = _home(hwnd, logger, "batch-home-before")
         image, details = _open(hwnd, logger)
         rows = hunt_rows(image, details["texts"])
-        if rows and rows["狩猎场"] != 160:
+        if (rows and rows["狩猎场"] != 160) or compact_hunt_rows(details["texts"]) is not None:
             ok, reason = return_from_settlement(hwnd, image, logger=logger)
             if not ok:
                 raise RuntimeError(reason)

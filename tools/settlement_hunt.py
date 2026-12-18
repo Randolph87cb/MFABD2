@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from chapter_collection import _one, _write_record, game_day_key, GAME_ZONE
-from daily_settlement import (STATE_ROOT, _click, _field, _load_record, _open, _page, _wait, hunt_rows,
+from daily_settlement import (STATE_ROOT, _click, _field, _load_record, _open, _page, _wait, hunt_rows, compact_hunt_rows,
                               batch_covers, recognize_business_reward, recognize_settlement_page, return_from_settlement)
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
@@ -44,7 +44,14 @@ def resource_values(details):
 def read_hunt(image, item, details):
     title, resource, capacities, target_pattern, icon = HUNTS[item]
     entries = details["texts"]
-    y = hunt_rows(image, entries).get(title)
+    compact = compact_hunt_rows(entries)
+    balance = resource_values(details)[resource]
+    if compact is not None and title not in compact and balance == 0:
+        # Only a zero balance and a positively identified replacement layout
+        # can stand in for a completed row. This result has no action point.
+        return dict(item=item, status="exhausted", balance=0, target=None, reordered=True,
+                    capacity=int(details["resources"][resource].split("/")[1]))
+    y = (compact if compact is not None else hunt_rows(image, entries)).get(title)
     if y is None:
         raise ValueError("hunt title/top layout not verified")
     target_box = (300, y + 30, 780, y + 75)
@@ -61,7 +68,6 @@ def read_hunt(image, item, details):
         if not _field(image, entries, label, (x - 65, y + 30, x + 65, y + 75)):
             raise ValueError("quantity controls not verified")
     quantity = int(count.group(1))
-    balance = resource_values(details)[resource]
     cost = _one(entries, r"0|[1-9]\d{0,2}", (2080, y - 10, 2165, y + 25))
     target = targets[0] if targets else reread.group()
     result = dict(item=item, target=re.sub(r"[·>▶▸，,]", "", target), count=quantity, balance=balance,
@@ -112,8 +118,83 @@ def verify_free_max(first, second):
         raise RuntimeError("MAX/free cost not verified; no consumption")
 
 
+def _interrupted_hunt_paths(record):
+    """Bind an uncheckpointed reward to its dispatch and immediate home recovery."""
+    root = Path(record["log_root"]).resolve()
+    run = root.parent.parent
+    item, day = record["item"], record["game_day"]
+
+    def events(folder):
+        return [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def capture(folder, event):
+        path = Path(event["screenshot"]).resolve()
+        if path.parent != folder or game_day_key(datetime.fromisoformat(event["time"])) != day:
+            raise ReceiptBlocked("hunt evidence outside original directory/day; never replay")
+        return str(path)
+
+    trail = events(root)
+    dispatch = [i for i, e in enumerate(trail) if e.get("key") == "single_free_hunt_" + item
+                and e["action"] == "click"]
+    if len(dispatch) != 1 or dispatch[0] < 2:
+        raise ReceiptBlocked("original hunt dispatch not unique; never replay")
+    i = dispatch[0]
+    click = trail[i]
+    sources = trail[i - 2:i]
+    clicked_at = datetime.fromisoformat(click["time"]).replace(tzinfo=GAME_ZONE)
+    if (click["dry_run"] or [click["x"], click["y"]] != record["row"]["point"]
+            or not datetime.fromisoformat(record["reserved_at"]).replace(microsecond=0) <= clicked_at <= datetime.now(GAME_ZONE)
+            or game_day_key(clicked_at) != day
+            or any(e["action"] != "hunt_sample" or e["item"] != item for e in sources)
+            or capture(root, sources[1]) != record["before"]
+            or any(e["action"] == "click" for e in trail[i + 1:])):
+        raise ReceiptBlocked("hunt source or dispatch conflict; never replay")
+    waits = [e for e in trail[i + 1:] if e["action"] == "wait_recognition"]
+    if not waits or any(e["label"] != item + "-reward" for e in waits):
+        raise ReceiptBlocked("original hunt reward observations missing; never replay")
+
+    master = events(run)
+    failures = [i for i, e in enumerate(master) if e["stage"] == "settlement_hunts"
+                and e["status"] == "error" and Path(e["log_root"]).resolve() == root]
+    if len(failures) != 1:
+        raise ReceiptBlocked("original hunt failure missing or ambiguous; never replay")
+    following = master[failures[0] + 1:failures[0] + 3]
+    if [(e["stage"], e["status"]) for e in following] != [("quick_hunt", "error"), ("prepare_home", "start")]:
+        raise ReceiptBlocked("no immediate hunt recovery; never replay")
+    recovery = Path(following[-1]["log_root"]).resolve()
+    if recovery.parent.parent != run or recovery.name != "00-recover-after-failure":
+        raise ReceiptBlocked("unrelated hunt recovery; never replay")
+    steps = events(recovery)
+    if (len(steps) < 3 or steps[0].get("flow") != "ensure_home"
+            or steps[1].get("state") != "reward_overlay" or steps[2]["action"] != "click"
+            or steps[2]["key"] != "reward_overlay_dismiss" or steps[2]["dry_run"]):
+        raise ReceiptBlocked("original reward dismissal unverified; never replay")
+    observations = []
+    for event in steps[3:]:
+        if event["action"] == "click":
+            break
+        if (event["action"] == "settlement_recovery"
+                or event["action"] == "verify_click" and event["key"] == "reward_overlay_dismiss"):
+            observations.append(event)
+    timestamps = [datetime.fromisoformat(e["time"]) for e in (*sources, click, waits[-1], steps[1], steps[2], *observations)]
+    if timestamps != sorted(timestamps):
+        raise ReceiptBlocked("hunt evidence out of order; never replay")
+    post = [capture(recovery, e) for e in observations]
+    if len(set(post)) < 2 or len(set(post)) != len(post):
+        raise ReceiptBlocked("original hunt post captures incomplete; never replay")
+    return capture(root, sources[0]), capture(root, waits[-1]), capture(recovery, steps[1]), post
+
+
+def _check_hunt_post(before_details, before, expected, details, after):
+    if (resource_values(details) != tuple(expected) or after["status"] != "exhausted"
+            or (not after.get("reordered") and after["target"] != before["target"])
+            or any(a.split("/")[-1] != b.split("/")[-1] for a, b in
+                   zip(before_details["resources"][1:], details["resources"][1:]))):
+        raise RuntimeError("hunt resource delta, target or exhaustion unverified; pending, never replay")
+
+
 def reconcile_pending_hunt(hwnd, logger, item, day):
-    """Only original reward + exact deduction + two current frames can resolve intent."""
+    """Resolve only an original free MAX, reward and two exact post frames."""
     path = STATE_ROOT / day / (item + ".json")
     record = _load_record(path, day, item)
     if not record or record["status"] != "action_pending" or game_day_key() != day:
@@ -131,18 +212,45 @@ def reconcile_pending_hunt(hwnd, logger, item, day):
     expected[before["resource"]] -= before["cost"]
     if record.get("expected_resources") != expected:
         raise RuntimeError("pending accounting mismatch; no input")
-    reward_image = Image.open(record["reward"]).convert("RGB")
-    if not recognize_business_reward(reward_image)[0]:
-        raise RuntimeError("pending original reward missing; no input")
+    original_post = None
+    if not record.get("reward"):
+        first, reward, overlay, original_post = _interrupted_hunt_paths(record)
+        first_image = Image.open(first).convert("RGB")
+        state, details = recognize_settlement_page(first_image)
+        if (state != "daily" or first == record["before"]
+                or list(before_details["resources"]) != record["resource_counters"]
+                or list(resource_values(before_details)) != record["resources"]
+                or any(before[key] != record["row"][key] for key in ("target", "count", "cost", "resource"))
+                or list(before["point"]) != record["row"]["point"]):
+            raise ReceiptBlocked("original hunt source conflict; never replay")
+        verify_free_max((first_image, details, read_hunt(first_image, item, details)),
+                        (before_image, before_details, before))
+        with Image.open(overlay) as image:
+            found, info = recognize_business_reward(image)
+        if not found:
+            raise RuntimeError("hunt recovery reward unverified; never replay")
+        record.update(reward=reward, reward_kinds=info["kinds"])
+    with Image.open(record["reward"]) as image:
+        found, info = recognize_business_reward(image)
+    if not found or ("reward_kinds" in record and info["kinds"] != record["reward_kinds"]):
+        raise RuntimeError("pending original reward missing or conflicting; no input")
     post = []
-    for index in (1, 2):
-        _, details, after, screenshot = sample_hunt(hwnd, logger, item, f"{item}-reconcile-{index}")
-        if (resource_values(details) != tuple(expected) or after["target"] != before["target"]
-                or any(a.split("/")[-1] != b.split("/")[-1] for a, b in
-                       zip(before_details["resources"][1:], details["resources"][1:]))
-                or after["status"] != "exhausted"):
-            raise RuntimeError("pending result not reconciled; never replay")
-        post.append(screenshot)
+    if original_post:
+        for screenshot in original_post:
+            with Image.open(screenshot) as image:
+                state, details = recognize_settlement_page(image)
+                if state != "daily":
+                    raise RuntimeError("original hunt recovery page unverified; never replay")
+                _check_hunt_post(before_details, before, expected, details, read_hunt(image, item, details))
+            post.append(screenshot)
+        post = post[:2]
+    else:
+        for index in (1, 2):
+            _, details, after, screenshot = sample_hunt(hwnd, logger, item, f"{item}-reconcile-{index}")
+            _check_hunt_post(before_details, before, expected, details, after)
+            post.append(screenshot)
+    if game_day_key() != day:
+        raise RuntimeError("game day changed; keep hunt pending")
     record.update(status="completed", post=post, verified_at=datetime.now(GAME_ZONE).isoformat(),
                   reconciliation="Original free MAX and reward plus two exact-deduction frames; no input sent")
     _write_record(path, record)
@@ -198,12 +306,7 @@ def run_hunt_item(hwnd, logger, item, day):
     post = []
     for index in (1, 2):
         _, after, changed, capture = sample_hunt(hwnd, logger, item, f"{item}-post-{index}")
-        if (tuple(expected) != resource_values(after) or changed["target"] != row["target"]
-                or any(a.split("/")[-1] != b.split("/")[-1] for a, b in
-                       zip(details["resources"][1:], after["resources"][1:]))):
-            raise RuntimeError("hunt resource delta or target changed; pending, no replay")
-        if changed["status"] != "exhausted":
-            raise RuntimeError("free MAX did not exhaust available complete runs; pending, no replay")
+        _check_hunt_post(details, row, expected, after, changed)
         post.append(capture)
     record.update(status="completed", post=post, verified_at=datetime.now(GAME_ZONE).isoformat())
     _write_record(path, record)
@@ -232,18 +335,25 @@ def run_settlement_hunts(*, dry_run, log_root):
                     continue
                 record = json.loads(path.read_text(encoding="utf-8"))
                 if record.get("status") != "completed":
-                    pending.append(path.stem)
+                    pending.append((path.stem, bool(record.get("reward"))))
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
         if pending and dry_run:
             raise RuntimeError("pending hunt requires accounting; dry-run makes no journal changes")
-        for item in pending:
+        opened = False
+        for item, has_reward in pending:
             try:
+                # A checkpointed reward needs fresh settlement samples. When
+                # the reward was missed, verify the entire old trail first.
+                if has_reward and not opened:
+                    _open(hwnd, logger)
+                    opened = True
                 reconcile_pending_hunt(hwnd, logger, item, day)
             except (OSError, KeyError) as exc:
                 raise ReceiptBlocked(f"original hunt accounting evidence unavailable for {day}/{item}: {exc}") from exc
-        _open(hwnd, logger, dry_run)
+        if not opened:
+            _open(hwnd, logger, dry_run)
         if dry_run:
             return True, "dry-run free hunts; no input or journal"
         hunted = run_hunt_item(hwnd, logger, "hunting_ground", day)
@@ -251,10 +361,8 @@ def run_settlement_hunts(*, dry_run, log_root):
         # Gold/slime share it; audit the actual remainder, never navigate to old maps.
         readings = []
         for index in (1, 2):
-            image, details, row, _ = sample_hunt(hwnd, logger, "hunting_ground", f"rice-route-recheck-{index}")
+            _, details, row, _ = sample_hunt(hwnd, logger, "hunting_ground", f"rice-route-recheck-{index}")
             readings.append(resource_values(details))
-            if not hunt_rows(image, details["texts"]):
-                raise RuntimeError("gold/slime audit title unverified")
         if readings[0] != readings[1] or readings[-1][1] >= 6:
             raise RuntimeError("remaining free rice requires separate review; no route consumption")
         logger.event(action="route_rice_readonly", free_rice=readings[-1][1], capacity=row["capacity"],

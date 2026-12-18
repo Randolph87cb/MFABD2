@@ -90,6 +90,13 @@ def recognize_settlement_page(image):
             footer = ImageOps.autocontrast(image.crop((1840, 1205, 2000, 1255)).convert("L")).convert("RGB")
             if not _crop_text(footer, (0, 0, footer.width, footer.height), "一键进行"):
                 return "unknown", {**details, "error": "batch footer missing or obscured"}
+        # A link icon can be joined to the customer heading. Isolate the
+        # actual title before using it as a neighbor or a claim anchor.
+        title = TITLES["regular_customers"]
+        for i, (x, y, text, score) in enumerate(entries):
+            if (350 <= x <= 520 and 145 <= y <= 1080 and title in text and text != title
+                    and _field(image, [], title, (350, round(y) - 22, 522, round(y) + 22))):
+                entries[i] = (x, y, title, score)
         return "daily", {**details, "resources": resources}
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
@@ -138,8 +145,36 @@ def hunt_rows(image, entries):
     return matching[0] if len(matching) == 1 else {}
 
 
+def compact_hunt_rows(entries):
+    """Completed hunts can move below the fold. Prove the new top by its neighbors."""
+    rows = _customer_scan_rows(entries)
+    income = rows.get(TITLES["restaurant_income"])
+    if income is None:
+        return None
+    visible = {title: rows[title] for title in HUNT_HEADINGS if title in rows}
+    if abs(income - 160) <= 4 and not visible:
+        hunts = {}
+    elif (abs(income - 304) <= 4 and set(visible) == {"圣石洞穴"}
+          and abs(visible["圣石洞穴"] - 160) <= 4):
+        hunts = {"圣石洞穴": 160}
+    else:
+        return None
+    # Require an uninterrupted sequence, including the row below the basket.
+    following = [TITLES["fishing_basket"]]
+    if TITLES["regular_customers"] in rows:
+        following.insert(0, TITLES["regular_customers"])
+    for index, title in enumerate(following, 1):
+        if abs(rows.get(title, 0) - income - 144 * index) > 5:
+            return None
+    next_y = income + 144 * (len(following) + 1)
+    if not any(abs(rows.get(title, 0) - next_y) <= 5
+               for title in ("任务奖励", "玩法奖励", r"免费抽抽乐[一－—-]服装", r"免费抽抽乐[一－—-]装备")):
+        return None
+    return hunts
+
+
 def business_at_top(image, entries):
-    return bool(hunt_rows(image, entries))
+    return compact_hunt_rows(entries) is not None or bool(hunt_rows(image, entries))
 
 
 def _customer_neighbors(entries, y):
@@ -362,9 +397,11 @@ def recognize_business_reward(image):
         return False, {}
     try:
         entries = _ocr_entries(image)
-        kinds = _one(entries, r"获得([1-9]\d?)种", (1050, 435, 1260, 480))
-        ok = (kinds is not None and bool(_one(entries, "REWARD", (1070, 365, 1300, 430)))
-              and bool(_one(entries, ".*点击画面即可返回。", (970, 1150, 1330, 1220))))
+        kinds = _field(image, entries, r"获得([1-9]\d?)种", (1050, 435, 1260, 480))
+        # The dimmed task row can still be read just above the return prompt.
+        ok = (kinds is not None and bool(_field(image, entries, "REWARD", (1070, 365, 1300, 430),
+                                                crop_box=(1035, 360, 1270, 435)))
+              and bool(_field(image, entries, "点击画面即可返回。", (1035, 1170, 1280, 1210))))
         return ok, {"kinds": int(kinds.group(1)) if kinds else None, "texts": entries}
     except Exception as exc:
         return False, {"error": repr(exc)}
@@ -691,7 +728,7 @@ def run_settlement_business(*, dry_run, log_root):
         image, details = opened
         claimed = []
         rows = hunt_rows(image, details["texts"])
-        reordered = rows.get("狩猎场", 160) != 160
+        reordered = rows.get("狩猎场", 160) != 160 or compact_hunt_rows(details["texts"]) is not None
         items = ("restaurant_income", "fishing_basket", "regular_customers") if reordered else ITEMS
         for item in items:
             if covered[item] or records[item] is not None:
