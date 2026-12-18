@@ -54,6 +54,7 @@ from quick_hunt import (  # noqa: E402
 )
 from win32_windowpos_click import click_client  # noqa: E402
 from daily_arena import run_daily_arena  # noqa: E402
+from settlement_arena import leave_arena_setup, return_arena_home  # noqa: E402
 from daily_settlement import (run_settlement_business as run_business_management,
                               recognize_settlement_page, return_from_settlement)  # noqa: E402
 from settlement_hunt import run_settlement_hunts  # noqa: E402
@@ -109,6 +110,8 @@ DAILY_READY_STATES = {
     "gacha_result",
     "gacha_item_overlay",
     "arena_lobby",
+    "arena_auto_battle_dialog",
+    "arena_battle_prep",
     "quick_hunt_map",
     "quick_hunt_setup",
     "business_management_dialog",
@@ -1260,6 +1263,14 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             key = "plaza_home"
             description = "return home from plaza"
             expected = {"real_home", "home_overlay", "blocking_ad_overlay", "loading"}
+        elif state in {"arena_auto_battle_dialog", "arena_battle_prep"}:
+            try:
+                lobby = leave_arena_setup(hwnd, image, state, logger)
+                return_arena_home(hwnd, lobby, logger)
+            except (ValueError, RuntimeError) as exc:
+                logger.failure(str(exc))
+                return False, str(exc)
+            return True, "returned to real_home"
         elif state == "arena_lobby":
             key = "arena_home"
             description = "return home from arena lobby"

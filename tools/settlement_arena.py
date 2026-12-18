@@ -5,57 +5,86 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
 from chapter_collection import _entries, _one, _crop_text, _write_record, game_day_key, GAME_ZONE
-from daily_settlement import _open, _click, _wait, _page, recognize_settlement_page
+from daily_settlement import _bright, _open, _click, _wait, recognize_settlement_page
 from free_gacha import RunLogger, safe_capture_client, classify_state
 from open_game import find_game_window
 from receipt_scope import ReceiptBlocked, require_receipt_day
 
 WINE_CAP = 40
-from reward_flow import prepare_actionable_home
-
 STATE_ROOT = Path(__file__).resolve().parents[1] / "state/settlement_arena"
 
 
-def _error(image, box, name):
+def _control(image, box, name):
+    """Locate one complete control within its label row, retaining the original error bound."""
     with Image.open(Path(__file__).parent / "assets" / name) as source:
-        return float(np.abs(np.asarray(image.convert("RGB").crop(box), dtype=float) -
-                            np.asarray(source.convert("RGB"), dtype=float)).mean())
+        template = np.asarray(source.convert("RGB"))
+    region = np.asarray(image.crop(box).convert("RGB"))
+    _, _, (x, y), _ = cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_SQDIFF))
+    h, w = template.shape[:2]
+    if np.mean(cv2.absdiff(region[y:y + h, x:x + w], template)) < 8:
+        return box[0] + x + w // 2, box[1] + y + h // 2
+    return None
 
 
-def read_dialog(image):
+def _anchor(entries, label, box):
+    if not _one(entries, label, box):
+        raise ValueError(f"arena dialog label unverified: {label}")
+    left, top, right, bottom = box
+    return next((round(x), round(y)) for x, y, _, _ in entries if left <= x <= right and top <= y <= bottom)
+
+
+def _dialog_buttons(image):
+    """Navigation identity only. A failed option reading must not prevent cancellation."""
     if image.size != (2304, 1296):
         raise ValueError("unverified arena size")
     entries = _entries(image)
-    anchors = (("自动战斗", (710, 295, 910, 355)),
-               ("仅使用免费鲜血鸡尾酒", (1240, 295, 1530, 355)),
-               ("设置鲜血鸡尾酒消耗量", (710, 360, 1080, 415)),
-               ("自动跳过战斗", (710, 470, 1000, 525)),
-               ("后台模式", (710, 580, 940, 635)),
-               ("取消", (900, 955, 1030, 1020)))
-    if not all(_one(entries, text, box) for text, box in anchors):
-        raise ValueError("new arena dialog controls unverified")
-    multiplier = _crop_text(image, (1500, 386, 1557, 437), "1倍")
+    _anchor(entries, "自动战斗", (710, 285, 910, 365))
+    _anchor(entries, "MAX", (1410, 725, 1550, 810))
+    cancel = _anchor(entries, "取消", (900, 935, 1030, 1020))
+    start = _anchor(entries, "战斗开始", (1150, 935, 1275, 1020))
+    x, y = cancel
+    button = image.crop((x - 60, y - 20, x + 60, y + 20)).convert("L")
+    if abs(start[1] - y) > 4 or np.median(np.asarray(button)) < 180:
+        raise ValueError("arena dialog buttons obscured or misaligned")
+    return entries, cancel, start
+
+
+def read_dialog(image):
+    entries, _, start = _dialog_buttons(image)
+    # Wrapped explanations shift the upper rows and the footer independently.
+    _, free_y = _anchor(entries, "仅使用免费鲜血鸡尾酒", (1240, 285, 1530, 365))
+    _, settings_y = _anchor(entries, "设置鲜血鸡尾酒消耗量", (710, 350, 1080, 425))
+    _anchor(entries, "自动跳过战斗", (710, 470, 1000, 525))
+    _, background_y = _anchor(entries, "后台模式", (710, 560, 940, 655))
+    free_box = (1520, free_y - 28, 1610, free_y + 28)
+    on = _control(image, free_box, "arena-free-wine-on.png")
+    off = _control(image, free_box, "arena-free-wine-off.png")
+    if bool(on) == bool(off):
+        raise ValueError("free wine switch unknown or ambiguous")
+    background = _control(image, (1520, background_y - 20, 1610, background_y + 45), "arena-background-off.png")
+    if not background or abs(background[0] - (on or off)[0]) > 4:
+        raise ValueError("arena foreground mode unverified")
+    y = start[1]
+    currency = _control(image, (1275, y - 23, 1307, y + 27), "arena-wine-cost.png")
+    if not currency:
+        raise ValueError("arena cost currency unknown")
+    multiplier = _crop_text(image, (1470, settings_y - 1, 1557, settings_y + 50), "1倍")
     # Grey caption and white count split in OCR; isolate the complete numeric
     # field instead of joining unrelated boxes or lowering its confidence.
-    count = _crop_text(image, (1180, 815, 1248, 875), r"([1-9]\d?)次")
-    crop = ImageOps.autocontrast(image.crop((1304, 960, 1340, 1010)).convert("L")).convert("RGB")
+    count = _crop_text(image, (1170, y - 171, 1265, y - 111), r"([1-9]\d?)次")
+    x = currency[0]
+    crop = ImageOps.autocontrast(image.crop((x + 13, y - 25, x + 59, y + 25)).convert("L")).convert("RGB")
     cost = _crop_text(crop, (0, 0, crop.width, crop.height), r"[1-9]\d?")
     wine = _crop_text(image, (1940, 40, 2035, 95), r"(0|[1-9]\d?)/40")
     if not multiplier or not count or not cost or not wine:
         raise ValueError("arena multiplier/count/cost/free balance unverified")
-    if not _crop_text(image, (1165, 960, 1275, 1010), "战斗开始"):
-        raise ValueError("arena start action unverified")
-    on = _error(image, (1534, 309, 1596, 343), "arena-free-wine-on.png") < 8
-    off = _error(image, (1534, 309, 1596, 343), "arena-free-wine-off.png") < 8
-    if on == off or _error(image, (1534, 595, 1596, 630), "arena-background-off.png") >= 8:
-        raise ValueError("free-only or foreground-mode switch unknown")
-    if _error(image, (1280, 974, 1302, 1004), "arena-wine-cost.png") >= 8:
-        raise ValueError("arena cost currency unknown")
-    return dict(free_only=on, count=int(count.group(1)), cost=int(cost.group()), wine=int(wine.group(1)), multiplier=1)
+    return dict(free_only=bool(on), count=int(count.group(1)), cost=int(cost.group()), wine=int(wine.group(1)),
+                multiplier=1, free_point=on or off, start_point=start)
 
 
 def read_lobby(image):
@@ -81,8 +110,13 @@ def return_arena_home(hwnd, image, logger):
 
 
 def verify_source(first, second):
-    if first != second or not second["free_only"] or second["count"] != 1 or second["cost"] != 1 or second["wine"] < 1:
+    fields = ("free_only", "count", "cost", "wine", "multiplier")
+    if (any(first[k] != second[k] for k in fields) or not second["free_only"]
+            or second["count"] != 1 or second["cost"] != 1 or second["multiplier"] != 1 or second["wine"] < 1):
         raise RuntimeError("one battle/one free wine not verified; no input")
+    for key in ("free_point", "start_point"):
+        if any(abs(a - b) > 3 for a, b in zip(first[key], second[key])):
+            raise RuntimeError("arena controls moved; no input")
 
 
 def _load(day):
@@ -124,10 +158,36 @@ def _prior_wine_baseline(day):
     return None
 
 
+def leave_arena_setup(hwnd, image, state, logger):
+    """Cancel setup without changing options or touching any battle receipt."""
+    def destination(*expected):
+        def recognize(frame):
+            current, _ = classify_state(frame)
+            return current in expected, {"state": current}
+        return recognize
+
+    if state == "arena_auto_battle_dialog":
+        _, cancel, _ = _dialog_buttons(image)
+        _click(hwnd, image, cancel, "arena_cancel_setup", logger)
+        image, details = _wait(hwnd, logger, "arena-cancelled", destination("arena_battle_prep", "arena_lobby"))
+        state = details["state"]
+    if state == "arena_battle_prep":
+        if image.size != (2304, 1296) or _bright(image, (128, 55, 146, 80)) < .20:
+            raise ValueError("arena preparation back control obscured")
+        _click(hwnd, image, (137, 67), "arena_leave_prep", logger)
+        image, _ = _wait(hwnd, logger, "arena-back-lobby", destination("arena_lobby"))
+    elif state != "arena_lobby":
+        raise ValueError("arena setup unverified; no input")
+    return image
+
+
 def _enter(hwnd, logger, dry_run):
     image = safe_capture_client(hwnd, logger=logger)
-    if classify_state(image)[0] == "arena_lobby":
+    state = classify_state(image)[0]
+    if state == "arena_lobby":
         return image
+    if state in {"arena_auto_battle_dialog", "arena_battle_prep"}:
+        return image if dry_run else leave_arena_setup(hwnd, image, state, logger)
     image, _ = _open(hwnd, logger, dry_run)
     if dry_run:
         return image
@@ -178,15 +238,21 @@ def run_settlement_arena(*, dry_run, log_root):
             ok, reason = operation(dry_run=False, log_root=log_root / name)
             if not ok:
                 raise RuntimeError(reason)
-        image = safe_capture_client(hwnd, logger=logger)
-        options = read_dialog(image)
+
+        def sample(label):
+            frame = safe_capture_client(hwnd, logger=logger)
+            try:
+                return frame, read_dialog(frame)
+            except ValueError:
+                logger.save_image(frame, f"arena-{label}-rejected.png")
+                raise
+
+        image, options = sample("options")
         if not options["free_only"]:
-            _click(hwnd, image, (1565, 326), "arena_new_free_only", logger)
+            _click(hwnd, image, options["free_point"], "arena_new_free_only", logger)
             _wait(hwnd, logger, "arena-free-only", lambda frame: (_read_safe(frame), {}))
-        image = safe_capture_client(hwnd, logger=logger)
-        first = read_dialog(image)
-        image = safe_capture_client(hwnd, logger=logger)
-        second = read_dialog(image)
+        _, first = sample("first")
+        image, second = sample("second")
         verify_source(first, second)
         if second["wine"] != before["wine"] or game_day_key() != day:
             raise RuntimeError("arena source/day changed; no battle")
@@ -197,7 +263,7 @@ def run_settlement_arena(*, dry_run, log_root):
         _write_record(path, record, reserve=True)
         if game_day_key() != day:
             raise RuntimeError("day changed after arena reservation")
-        _click(hwnd, image, (1250, 988), "arena_one_free_battle", logger)
+        _click(hwnd, image, second["start_point"], "arena_one_free_battle", logger)
         ok, reason = wait_and_close_repeat_result(dry_run=False, log_root=log_root / "result", require_repeat=True)
         if not ok:
             raise RuntimeError(reason)
