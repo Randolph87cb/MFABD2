@@ -276,6 +276,17 @@ def wait_for_home_notification_clear(
     return False, f"已返回主页，但{target_name}红点仍存在，不能判定该环节完成"
 
 
+def recognize_destination(image: Image.Image, recognize: Recognition) -> tuple[bool, dict[str, Any]]:
+    """Keep a network error distinct from both ordinary loading and a missed click."""
+    found, details = recognize(image)
+    if found or details.get("state") == "network_timeout":
+        return found, details
+    state, evidence = classify_state(image)
+    if state == "network_timeout":
+        return False, {**details, "state": state, "network_timeout_text": evidence["network_timeout_text"]}
+    return False, {**details, "network_loading": state in {"loading", "restaurant_loading"}}
+
+
 def wait_for_recognition(
     hwnd: int,
     *,
@@ -307,8 +318,8 @@ def wait_for_recognition(
             details=details,
             screenshot=str(screenshot),
         )
-        if found:
-            return True, image, details
+        if found or details.get("state") == "network_timeout":
+            return found, image, details
         now = time.monotonic()
         if details.get("network_loading"):
             deadline = min(now + timeout, limit)
@@ -330,11 +341,7 @@ def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
     wait = wait or wait_for_recognition
 
     def destination(frame):
-        found, details = recognize(frame)
-        if not found:
-            state, _ = classify_state(frame)
-            details = {**details, "network_loading": state in {"loading", "restaurant_loading"}}
-        return found, details
+        return recognize_destination(frame, recognize)
 
     for attempt in range(attempts):
         click(hwnd, image, point, key=key, logger=logger, dry_run=dry_run)
@@ -343,7 +350,7 @@ def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
         ok, image, details = wait(
             hwnd, logger=logger, label=f"{label}-attempt-{attempt + 1}",
             recognize=destination, timeout=timeout)
-        if ok or attempt == attempts - 1:
+        if ok or details.get("state") == "network_timeout" or attempt == attempts - 1:
             return ok, image, details
         # Capture again: the last poll may be stale after expensive OCR.
         image = safe_capture_client(hwnd, logger=logger)
@@ -355,7 +362,7 @@ def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
         logger.event(action="navigation_retry_source", key=key, confirmed=source,
                      attempt=attempt + 1, label=label, details=evidence, screenshot=str(screenshot))
         if not source:
-            return False, image, details
+            return False, image, evidence if evidence.get("state") == "network_timeout" else details
     return False, image, details
 
 

@@ -1093,7 +1093,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_state: str | None = None
     loading_transition_pending = False
-    timeout_acknowledged = False
+    acknowledgement_deadline = None
     overlay_dismissals = 0
     step = 0
     poll = AdaptivePoll()
@@ -1191,17 +1191,24 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             logger.event(action="stop", result="success", reason=reason)
             return True, reason
         if state == "network_timeout":
-            point = details["network_timeout_text"].get("confirm")
-            if timeout_acknowledged or point is None:
-                reason = ("network timeout persisted after acknowledgement" if timeout_acknowledged
-                          else "network timeout has no verified single confirmation")
+            if acknowledgement_deadline is None:
+                point = details["network_timeout_text"].get("confirm")
+                if point is None:
+                    reason = "network timeout has no verified single confirmation"
+                    logger.failure(reason)
+                    return False, reason
+                _click_logged_ratio(hwnd, image, point, key="network_timeout_confirm", logger=logger, attempt=1)
+                acknowledgement_deadline = min(time.monotonic() + 20.0, wait_limit)
+                loading_transition_pending = True
+                poll.reset()
+            # The fading dialog can still have fully legible text and a
+            # button. Observe it without issuing a second acknowledgement.
+            remaining = min(acknowledgement_deadline, last_progress_at + timeout) - time.monotonic()
+            if remaining <= 0:
+                reason = "network timeout persisted after acknowledgement"
                 logger.failure(reason)
                 return False, reason
-            _click_logged_ratio(hwnd, image, point, key="network_timeout_confirm", logger=logger, attempt=1)
-            timeout_acknowledged = True
-            # Only fresh navigation evidence can resume the daily run.
-            loading_transition_pending = True
-            time.sleep(poll.next_delay())
+            time.sleep(poll.next_delay(remaining=remaining))
             continue
         if state == "loading":
             loading_transition_pending = True

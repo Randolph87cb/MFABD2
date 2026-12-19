@@ -16,7 +16,8 @@ from open_game import find_game_window
 from quick_hunt import _rice_ocr_engine
 from receipt_scope import ReceiptBlocked, require_receipt_day
 from reward_flow import (_recognize_actionable_home, click_ratio_logged, navigate_from_home,
-                         prepare_actionable_home, swipe_ratio_logged, wait_for_recognition)
+                         prepare_actionable_home, recognize_destination, swipe_ratio_logged,
+                         wait_for_recognition)
 
 
 STATE_ROOT = Path(__file__).resolve().parents[1] / "state/daily_settlement"
@@ -252,18 +253,22 @@ def _click(hwnd, image, point, key, logger):
     click_ratio_logged(hwnd, image, (point[0] / 2304, point[1] / 1296), key=key, logger=logger)
 
 
+class SettlementNetworkTimeout(RuntimeError):
+    """A confirmed server timeout cannot be retried as a dropped navigation click."""
+
+    def __init__(self, label):
+        super().__init__(f"{label} interrupted by network_timeout; no input retry")
+
+
 def _wait(hwnd, logger, label, recognize):
     # The shared poller caps ordinary loading at ten minutes.
-    from free_gacha import classify_state
     def destination(image):
-        ok, details = recognize(image)
-        if not ok:
-            state, _ = classify_state(image)
-            details = {**details, "network_loading": state in {"loading", "restaurant_loading"}}
-        return ok, details
+        return recognize_destination(image, recognize)
     ok, image, details = wait_for_recognition(hwnd, logger=logger, label=label,
                                                recognize=destination, timeout=35)
     if not ok:
+        if details.get("state") == "network_timeout":
+            raise SettlementNetworkTimeout(label)
         raise RuntimeError(label + " unverified; no input retry")
     return image, details
 
@@ -286,6 +291,8 @@ def _open(hwnd, logger, dry_run=False, *, for_restaurant=False):
             hwnd, image, (197 / 2304, 309 / 1296), key="daily_settlement_entry",
             recognize=_page("daily"), label="settlement-entry", logger=logger, attempts=2)
         if not ok:
+            if details.get("state") == "network_timeout":
+                raise SettlementNetworkTimeout("daily-settlement entry")
             raise RuntimeError("daily-settlement entry unverified")
     if not dry_run:
         entries = details["texts"]
@@ -371,6 +378,8 @@ def enter_settlement_restaurant(*, dry_run, log_root):
             try:
                 _wait(hwnd, logger, "settlement-restaurant", destination)
                 return True, "restaurant entered without claiming"
+            except SettlementNetworkTimeout:
+                raise
             except RuntimeError:
                 if attempt:
                     raise
