@@ -140,6 +140,45 @@ class DailySupervisorTests(unittest.TestCase):
                 notify.assert_not_called()
                 improve.assert_not_called()
 
+    def test_launcher_update_on_retry_stops_existing_repair_thread(self) -> None:
+        # The first child has no update marker. The next child reports a
+        # confirmed blocker while the supervisor already has a repair thread.
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("daily_supervisor.git_status", return_value=(True, "")),
+            patch("daily_supervisor.reference_is_ready", return_value=(True, "")),
+            patch("daily_supervisor.snapshot_run_helpers", return_value={}),
+            patch("daily_supervisor.cleanup_after_attempt", return_value={"ok": True}) as cleanup,
+            patch("daily_supervisor.completion_report", return_value={"complete": False, "incomplete": ["start"]}),
+            patch("daily_supervisor.time.time", return_value=0),
+            patch("daily_supervisor.run_command") as run,
+            patch("daily_supervisor.run_codex_turn", return_value=CodexTurn(True, "thread-1", 0, None)) as repair,
+            patch("builtins.print"),
+        ):
+            root = Path(temporary)
+            summary = root / "logs/daily/current/run/summary.json"
+            summary.parent.mkdir(parents=True)
+
+            def failed_child(command, *, source, **kwargs):
+                payload = {"result": "failed", "reason": "launcher update"}
+                if source == "automation-2":
+                    payload["launcher_update_required"] = True
+                summary.write_text(json.dumps(payload), encoding="utf-8")
+                return CommandResult(2, [], [])
+
+            run.side_effect = failed_child
+            args = build_parser().parse_args(["--project-root", temporary, "--codex-path", "codex.cmd"])
+            self.assertEqual(supervise(args), 2)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(cleanup.call_count, 2)
+            self.assertNotIn("--force", run.call_args.args[0])
+            self.assertNotIn("--force-phase", run.call_args.args[0])
+            repair.assert_called_once()
+            log = next(root.glob("logs/supervisor/*/*/events.jsonl"))
+            events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events[-1]["event"], "repair_deferred_launcher_update")
+            self.assertEqual(events[-1]["summary"], str(summary))
+
     def test_repaired_run_notifies_once_after_successful_final_review(self) -> None:
         for final_ok in (True, False):
             with (
