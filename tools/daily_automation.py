@@ -1093,6 +1093,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
     previous_state: str | None = None
     loading_transition_pending = False
+    timeout_acknowledged = False
     overlay_dismissals = 0
     step = 0
     poll = AdaptivePoll()
@@ -1100,7 +1101,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         step += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
-        if state != "real_home":
+        if state not in {"real_home", "network_timeout"}:
             settlement_state, settlement_details = recognize_settlement_page(image)
             if settlement_state in {"daily", "challenge"}:
                 path = logger.save_image(image, f"step-{step:03d}-settlement.png")
@@ -1189,6 +1190,19 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             reason = "returned to real_home"
             logger.event(action="stop", result="success", reason=reason)
             return True, reason
+        if state == "network_timeout":
+            point = details["network_timeout_text"].get("confirm")
+            if timeout_acknowledged or point is None:
+                reason = ("network timeout persisted after acknowledgement" if timeout_acknowledged
+                          else "network timeout has no verified single confirmation")
+                logger.failure(reason)
+                return False, reason
+            _click_logged_ratio(hwnd, image, point, key="network_timeout_confirm", logger=logger, attempt=1)
+            timeout_acknowledged = True
+            # Only fresh navigation evidence can resume the daily run.
+            loading_transition_pending = True
+            time.sleep(poll.next_delay())
+            continue
         if state == "loading":
             loading_transition_pending = True
             last_progress_at = time.monotonic()
@@ -1797,7 +1811,12 @@ def run_daily(
                 log_root=run_root / "00-resume-game",
             )
 
-        needs_recovery = False
+        # A failed draw can leave its dialog open across supervisor runs.
+        # The settlement batch reads home balances before the gacha route.
+        needs_recovery = (
+            force_phase is None and phases_to_run[0] == "free_gacha"
+            and store.state["phases"]["free_gacha"]["status"] == "failed"
+        )
         for phase_id in phases_to_run:
             if needs_recovery:
                 # Preserve the original failure and its screenshots. Only a

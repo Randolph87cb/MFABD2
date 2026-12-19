@@ -45,6 +45,7 @@ from game_text_recognition import (
     recognize_home_labels,
     recognize_home_ad_labels,
     recognize_lastnight_result_labels,
+    recognize_network_timeout,
     recognize_plaza_labels,
     recognize_quick_hunt_map_labels,
     recognize_reward_overlay_labels,
@@ -170,6 +171,7 @@ FLOW_NAMES = {
 STATE_NAMES = {
     "unknown": "无法识别",
     "loading": "加载中",
+    "network_timeout": "连线请求超时",
     "terms_agreement": "游戏使用条款",
     "entry_screen": "游戏开始界面",
     "touch_ready": "点击开始界面",
@@ -206,6 +208,7 @@ STATE_NAMES = {
 }
 
 CLICK_NAMES = {
+    "network_timeout_confirm": "关闭连线超时提示",
     "touch_to_start": "开始游戏",
     "confirm_download": "下载",
     "dismiss_overlay": "关闭弹窗",
@@ -721,6 +724,11 @@ def classify_state(image: Image.Image) -> tuple[str, dict[str, Any]]:
 
     text_session = LabelRecognitionSession(image)
 
+    timed_out, timeout_text = recognize_network_timeout(image, session=text_session)
+    if timed_out:
+        details["network_timeout_text"] = timeout_text
+        return "network_timeout", details
+
     ad_match, ad_text = recognize_home_ad_labels(image, session=text_session)
     details["home_ad_text"] = ad_text
     if ad_match:
@@ -1190,7 +1198,7 @@ def wait_for_state(
             poll.reset()
         last_state = state
         last_image = image
-        if state in expected:
+        if state in expected or state == "network_timeout":
             return state, image
         now = time.monotonic()
         if state in LOADING_STATES:
@@ -1505,6 +1513,7 @@ def run_free_gacha(
     target_index = 0
     switched: set[str] = set()
     result_back_target: str | None = None
+    awaiting_result = False
     overlay_dismissals = 0
     last_progress_at = time.monotonic()
     wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
@@ -1560,6 +1569,7 @@ def run_free_gacha(
             target_index += 1
             wait_limit = time.monotonic() + MAX_NON_DOWNLOAD_WAIT
             result_back_target = None
+            awaiting_result = False
             last_progress_at = time.monotonic()
             logger.event(
                 action="progress",
@@ -1572,6 +1582,14 @@ def run_free_gacha(
                 reason = "all requested free gacha targets completed"
                 logger.event(action="stop", result="success", reason=reason)
                 return ActionResult(state, "stop", reason)
+
+        if state == "network_timeout" or (awaiting_result and state in {
+            "real_home", "gacha_page", "confirm_free_gacha",
+        }):
+            reason = f"free gacha interrupted by {state}; target completion unverified"
+            logger.failure(reason)
+            logger.event(action="stop", result="error", state=state, reason=reason, screenshot=str(image_path))
+            return ActionResult(state, "stop", reason)
 
         if state == "loading":
             logger.event(action="wait_loading", step=step)
@@ -1746,12 +1764,14 @@ def run_free_gacha(
                 description="confirm free gacha",
                 dry_run=dry_run,
                 logger=logger,
+                attempts=1,
                 wait_on_unknown_transition=True,
             )
             if not ok:
                 logger.failure(reason)
-                logger.event(action="stop", result="error", reason=reason, screenshot=str(image_path))
-                return ActionResult(state, "stop", reason)
+                logger.event(action="stop", result="error", state=next_state, reason=reason)
+                return ActionResult(next_state, "stop", reason)
+            awaiting_result = not dry_run
             if not dry_run and next_state == "gacha_page":
                 next_state, next_image = wait_for_state(
                     hwnd,
@@ -1762,16 +1782,13 @@ def run_free_gacha(
                     label="after-confirm-network-transition",
                 )
                 if next_state not in {"gacha_animation", "gacha_result", "loading"}:
-                    reason = (
-                        "free gacha confirmation stayed on gacha_page for 30 seconds; "
-                        "no second click was attempted"
-                    )
+                    reason = f"free gacha confirmation ended in {next_state}; no second click was attempted"
                     logger.failure(reason)
                     logger.event(
                         action="stop",
                         result="error",
                         reason=reason,
-                        screenshot=str(image_path),
+                        state=next_state,
                     )
                     return ActionResult(next_state, "stop", reason)
             if next_state == "gacha_animation":

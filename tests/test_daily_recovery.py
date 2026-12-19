@@ -84,6 +84,27 @@ class DailyRecoveryTests(unittest.TestCase):
         self.assertEqual(second_calls, ["arena"] + rewards)
         self.assertEqual(third_calls, rewards)
 
+    def test_failed_draw_resume_requires_home_before_batch_and_retains_failure_if_blocked(self):
+        def execute(phase, **kwargs):
+            if phase == "free_gacha":
+                raise daily.DailyRunError("network_timeout")
+            return "completed"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, calls = self.run_offline(root, execute, recovery=(False, "dialog"))
+            self.assertEqual((first, calls), (2, ["start", "quick_hunt", "free_gacha"]))
+            second, calls = self.run_offline(root, execute, recovery=(False, "dialog"))
+            self.assertEqual((second, calls), (2, []))
+            state = json.loads((root / "state/daily_automation.json").read_text("utf-8"))
+            self.assertEqual(state["phases"]["free_gacha"]["error"], "network_timeout")
+            third, calls = self.run_offline(root, execute)
+            self.assertEqual(third, 2)
+            self.assertEqual(calls, list(daily.CURRENT_PHASE_IDS)[2:])
+            state = json.loads((root / "state/daily_automation.json").read_text("utf-8"))
+            self.assertEqual(state["phases"]["free_gacha"]["status"], "failed")
+            self.assertEqual(state["phases"]["mail_rewards"]["status"], "completed")
+
     def test_claims_recovery_failure_keeps_earlier_errors_and_stops_before_prayer(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(daily, "ensure_home", side_effect=[

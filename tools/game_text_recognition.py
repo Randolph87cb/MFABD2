@@ -486,6 +486,7 @@ class LabelRecognitionSession:
 
     def __init__(self, image: Image.Image) -> None:
         self._source = image.convert("RGB")
+        self._raw_scores: list[float] = []
         self._observations: list[tuple[float, float, str]] | None = None
         self._error: dict[str, Any] | None = None
 
@@ -508,6 +509,7 @@ class LabelRecognitionSession:
         boxes = result.boxes if result.boxes is not None else ()
         texts = result.txts if result.txts is not None else ()
         scores = result.scores if result.scores is not None else ()
+        self._raw_scores = [float(score) for score in scores]
         self._observations = [
             (
                 float(np.mean(box[:, 0])) / self._source.width,
@@ -618,6 +620,51 @@ def _recognize_with_session(
     if session is not None:
         return session.recognize(groups)
     return _recognize_label_groups(image, groups)
+
+
+def recognize_network_timeout(
+    image: Image.Image, *, session: LabelRecognitionSession,
+) -> tuple[bool, dict[str, Any]]:
+    """Identify a timeout separately from permission to acknowledge its single button."""
+    texts, _, error = session.recognize({
+        "dialog": {"region": (0.36, 0.37, 0.28, 0.26), "labels": ()},
+    })
+    if error is not None:
+        return False, error
+    words = [_normalize_text(text) for text in texts["dialog"]]
+    message = "连线请求超时请检查网络连接状态"
+    if not (any("请求超时" in word or "网络连接状态" in word for word in words)
+            or ("说明" in words and "确认" in words)):
+        return False, {}
+
+    # The dimmed page can contribute unrelated labels. Isolate the entire
+    # dialog, including both sides of the button row, before locating a click.
+    left, top = round(image.width * .38), round(image.height * .39)
+    crop = image.crop((left, top, image.width - left, image.height - top))
+    width, height = crop.size
+    if width < 560:
+        crop = crop.resize((560, round(height * 560 / width)), Image.Resampling.LANCZOS)
+    dialog = LabelRecognitionSession(crop)
+    rows, error = dialog._load()
+    scores = dialog._raw_scores
+    details = {"texts": words, "crop": rows, "crop_scores": scores}
+    if error is not None:
+        details["error"] = error
+        return message in words, details
+    labels = [_normalize_text(text) for _, _, text in rows]
+    if message not in labels:
+        return message in words, details
+    # A weak extra detection may be a second button. Count it before
+    # filtering confidence, and never promote it to a click target.
+    if (labels == ["说明", message, "确认"] and len(scores) == 3
+            and all(score >= .90 for score in scores)
+            and "取消" not in words and words.count("确认") <= 1
+            and all(.40 <= x <= .60 for x, _, _ in rows)
+            and .12 <= rows[0][1] <= .34 and .36 <= rows[1][1] <= .61
+            and .68 <= rows[2][1] <= .90):
+        x, y, _ = rows[2]
+        details["confirm"] = ((left + x * width) / image.width, (top + y * height) / image.height)
+    return True, details
 
 
 def recognize_home_ad_labels(
