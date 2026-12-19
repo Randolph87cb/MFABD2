@@ -770,13 +770,19 @@ def supervise(args: argparse.Namespace) -> int:
 
         blocked = set(latest_report.get("receipt_blocked", ()))
         repairable = [phase for phase in latest_report.get("incomplete", ()) if phase not in blocked]
-        if blocked and not repairable and latest_cleanup.get("ok") and latest_result.returncode == 2:
+        if latest_result.returncode == 2 and latest_cleanup.get("ok"):
+            summary = {}
             try:
-                ended = (summary_path is not None and summary_path.stat().st_mtime >= attempt_started
-                         and read_state_file(summary_path).get("reached_end") is True)
+                if summary_path is not None and summary_path.stat().st_mtime >= attempt_started:
+                    summary = read_state_file(summary_path)
             except (OSError, ValueError):
-                ended = False
-            if ended:
+                pass  # Missing or invalid evidence must not suppress ordinary repair.
+            if summary.get("result") == "failed" and summary.get("launcher_update_required") is True:
+                logger.event("repair_deferred_launcher_update",
+                             "请在交互桌面完成官方启动器更新及管理员确认，再正常续跑。已保留失败并停止自动修复",
+                             reason=summary.get("reason"), summary=str(summary_path))
+                return 2
+            if blocked and not repairable and summary.get("reached_end") is True:
                 logger.event("repair_deferred_receipts", "仅剩需原始凭据核账的阶段，保留失败并停止自动修复",
                              completion=latest_report, summary=str(summary_path))
                 return 2

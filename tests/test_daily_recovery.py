@@ -11,13 +11,13 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import daily_automation as daily
 from daily_plan import REWARD_RECHECK_PHASE_IDS
-from daily_supervisor import completion_report
+from daily_supervisor import completion_report, latest_summary
 
 
 class DailyRecoveryTests(unittest.TestCase):
-    def run_offline(self, root, execute, recovery=(True, "home"), **kwargs):
+    def run_offline(self, root, execute, recovery=(True, "home"), *, window=123, **kwargs):
         with ExitStack() as stack:
-            for name, value in (("wait_for_network", True), ("find_game_window", 123),
+            for name, value in (("wait_for_network", True), ("find_game_window", window),
                                 ("ensure_home", recovery)):
                 stack.enter_context(patch.object(daily, name, return_value=value))
             stack.enter_context(patch.object(daily, "os"))
@@ -117,6 +117,32 @@ class DailyRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result, calls = self.run_offline(Path(directory), lambda *a, **k: "completed", force_phase="arena")
         self.assertEqual((result, calls), (0, ["arena"]))
+
+    def test_only_confirmed_update_stall_marks_start_or_resume_for_manual_update(self):
+        for resume in (False, True):
+            for error_type in (daily.LauncherUpdateRequired, PermissionError):
+                error = error_type(13, "launcher diagnostic (log: starter-current.log)")
+                with (self.subTest(resume=resume, error=error_type), tempfile.TemporaryDirectory() as directory,
+                      patch.object(daily, "open_game", side_effect=error) as launch,
+                      patch.object(daily, "safe_capture_client") as capture,
+                      patch.object(daily, "click_client") as click):
+                    root = Path(directory)
+                    if resume:
+                        self.run_offline(root, lambda *args, **kwargs: "completed")
+                    result, calls = self.run_offline(root, daily._execute_daily_phase, window=0)
+                    self.assertEqual((result, calls), (2, [] if resume else ["start"]))
+                    failure = next(root.glob("logs/daily/*/*/**/failure.txt"))
+                    self.assertIn(repr(error), failure.read_text(encoding="utf-8"))
+                    summary = json.loads(latest_summary(root).read_text(encoding="utf-8"))
+                    self.assertEqual(summary["result"], "failed")
+                    self.assertIs(summary["launcher_update_required"], error_type is daily.LauncherUpdateRequired)
+                    self.assertIn("starter-current.log", summary["reason"])
+                    self.assertEqual(set(summary["failures"]), set(calls))
+                    self.assertEqual(summary["state"]["phases"]["start"]["status"], "completed" if resume else "failed")
+                    self.assertEqual(completion_report(root)["receipt_blocked"], [])
+                    launch.assert_called_once()
+                    capture.assert_not_called()
+                    click.assert_not_called()
 
     def test_launcher_permission_block_keeps_failure_evidence_without_game_input(self):
         error = PermissionError(13, "official launcher update is stalled requesting administrator privileges")

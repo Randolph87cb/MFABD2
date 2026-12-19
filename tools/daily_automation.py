@@ -44,7 +44,7 @@ from game_text_recognition import (  # noqa: E402
     recognize_entry_status,
     recognize_return_home_control,
 )
-from open_game import find_game_window, open_game  # noqa: E402
+from open_game import LauncherUpdateRequired, find_game_window, open_game  # noqa: E402
 from quick_hunt import (  # noqa: E402
     enter_quick_hunt,
     maximize_and_confirm_quick_hunt,
@@ -695,6 +695,8 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001
         reason = f"failed to open game: {exc!r}"
         logger.failure(reason)
+        if isinstance(exc, LauncherUpdateRequired):
+            raise
         return False, reason
 
     last_progress_at = time.monotonic()
@@ -1369,6 +1371,10 @@ def _require_phase(
         ok, reason = operation(log_root=log_root)
     except MaintenanceDeferred:
         raise
+    except LauncherUpdateRequired as exc:
+        master.event(stage, "error", "官方启动器更新停在管理员权限请求，需在交互桌面完成更新",
+                     technical_reason=str(exc), log_root=str(log_root))
+        raise
     except Exception as exc:
         stage_name = MASTER_STAGE_NAMES.get(stage, stage)
         reason = f"未处理异常：{exc!r}"
@@ -1861,6 +1867,7 @@ def run_daily(
         master.event("daily", "error", f"任务停止，详细原因：{reason}", traceback=traceback.format_exc())
         master.summary(
             result="failed",
+            launcher_update_required=isinstance(exc, LauncherUpdateRequired),
             reason=reason,
             failures=failures,
             completed_phases=completed_phases,

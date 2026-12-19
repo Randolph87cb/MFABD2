@@ -105,6 +105,41 @@ class DailySupervisorTests(unittest.TestCase):
                     notify.assert_not_called()
                     self.assertEqual(result, 2)
 
+    def test_launcher_update_deferral_requires_current_failure_evidence_and_cleanup(self) -> None:
+        for marker, fresh, cleanup, defer in (
+            (True, True, True, True),
+            (True, False, True, False),
+            (False, True, True, False),
+            (True, True, False, False),
+        ):
+            with (
+                self.subTest(marker=marker, fresh=fresh, cleanup=cleanup),
+                tempfile.TemporaryDirectory() as temporary,
+                patch("daily_supervisor.git_status", return_value=(True, "")),
+                patch("daily_supervisor.reference_is_ready", return_value=(True, "")),
+                patch("daily_supervisor.run_automation_attempt",
+                      return_value=(CommandResult(2, [], []), {"ok": cleanup})) as attempt,
+                patch("daily_supervisor.run_codex_turn", return_value=CodexTurn(False, None, 1, "test")) as repair,
+                patch("daily_supervisor.notify_success") as notify,
+                patch("daily_supervisor.improve_after_success") as improve,
+                patch("builtins.print"),
+            ):
+                root = Path(temporary)
+                summary = root / "logs/daily/current/run/summary.json"
+                summary.parent.mkdir(parents=True)
+                summary.write_text(json.dumps({"result": "failed", "reason": "PermissionError",
+                                               "launcher_update_required": marker}), encoding="utf-8")
+                args = build_parser().parse_args(["--project-root", temporary, "--codex-path", "codex.cmd"])
+                with patch("daily_supervisor.time.time", return_value=summary.stat().st_mtime + (-1 if fresh else 1)):
+                    self.assertEqual(supervise(args), 2)
+                attempt.assert_called_once()
+                self.assertEqual(repair.called, not defer)
+                log = next(root.glob("logs/supervisor/*/*/events.jsonl"))
+                events = [json.loads(line)["event"] for line in log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual("repair_deferred_launcher_update" in events, defer)
+                notify.assert_not_called()
+                improve.assert_not_called()
+
     def test_repaired_run_notifies_once_after_successful_final_review(self) -> None:
         for final_ok in (True, False):
             with (

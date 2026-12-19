@@ -24,9 +24,14 @@ WINDOW_CLASS = "UnityWndClass"
 WINDOW_TITLE = "BrownDust II"
 STARTER_ATTEMPTS = 2
 STARTER_LOG_XOR_KEY = b"NNEEOOWWIIZZ"
+ELEVATION_REQUEST = b"Launcher update requires administrator privileges. Requesting elevation..."
 
 user32 = ctypes.windll.user32
 EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+
+class LauncherUpdateRequired(PermissionError):
+    """The official updater stalled at an interactive elevation request."""
 
 
 def _class_name(hwnd: int) -> str:
@@ -92,7 +97,14 @@ def _stop_stalled_starter(process: subprocess.Popen[bytes]) -> None:
 def _new_starter_log_data(
     previous: tuple[tuple[str, int, int], ...],
     current: tuple[tuple[str, int, int], ...],
+    *,
+    latest_only: bool = False,
 ):
+    if latest_only:
+        # File names contain the launch timestamp. A newer, even partial, log
+        # supersedes the previous launch's download and elevation state.
+        changed = set(current).difference(previous)
+        current = (max(changed),) if changed else ()
     old = {name: (size, modified) for name, size, modified in previous}
     for name, size, modified in current:
         if old.get(name) == (size, modified):
@@ -119,7 +131,7 @@ def _starter_log_message(
     terminal: bool = False,
 ) -> Path | None:
     """Match this attempt's records in the starter's XOR-obfuscated hex log."""
-    for path, data in _new_starter_log_data(previous, current):
+    for path, data in _new_starter_log_data(previous, current, latest_only=terminal):
         # Each logger call resets the key, so records need not share alignment.
         for message in messages:
             for offset in range(len(STARTER_LOG_XOR_KEY)):
@@ -138,10 +150,10 @@ def _starter_is_downloading(previous, current) -> bool:
     starts = (b"OnDownloadStarted: file:", b"Download Start: URL:", b"Download Start. try:")
     stops = (b"OnDownloadComplete:", b"OnGameDownloadComplete", b"Download Complete:",
              b"Download Complete.", b"Download Fail", b"Download Error",
-             b"Download Cancel", b"OnDownloadError")
-    latest = ("", -1, False)
-    for path, data in _new_starter_log_data(previous, current):
-        # The timestamp is in the file name when the launcher rotates logs.
+             b"Download Cancel", b"OnDownloadError", ELEVATION_REQUEST)
+    latest_index = -1
+    active = False
+    for _, data in _new_starter_log_data(previous, current, latest_only=True):
         for downloading, markers in ((True, starts), (False, stops)):
             for marker in markers:
                 for offset in range(len(STARTER_LOG_XOR_KEY)):
@@ -150,9 +162,9 @@ def _starter_is_downloading(previous, current) -> bool:
                         for i, value in enumerate(marker)
                     )
                     index = data.rfind(encoded)
-                    if index >= 0 and (path.name, index) > latest[:2]:
-                        latest = (path.name, index, downloading)
-    return latest[2]
+                    if index > latest_index:
+                        latest_index, active = index, downloading
+    return active
 
 
 def _starter_disk_space_failure(
@@ -171,9 +183,8 @@ def _starter_elevation_block(
 ) -> Path | None:
     # Requesting elevation is normal during a successful update. It is a
     # blocker only if it is still the final record after the stall deadline.
-    message = b"Launcher update requires administrator privileges. Requesting elevation..."
     return _starter_log_message(previous, current, (
-        message + b"\r\r\n", message + b"\r\n",
+        ELEVATION_REQUEST + b"\r\r\n", ELEVATION_REQUEST + b"\r\n",
     ), terminal=True)
 
 
@@ -222,7 +233,7 @@ def open_game(timeout: float = 90.0) -> int:
                 elevation_log = _starter_elevation_block(attempt_logs, current_log_activity)
                 if elevation_log is not None:
                     _stop_stalled_starter(process)
-                    raise PermissionError(
+                    raise LauncherUpdateRequired(
                         errno.EACCES,
                         "official launcher update is stalled requesting administrator privileges; "
                         "complete the official launcher update interactively before retrying "

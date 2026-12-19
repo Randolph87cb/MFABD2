@@ -135,6 +135,7 @@ class StarterElevationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             result, process, popen, elapsed = self.run_startup(
                 Path(temporary), [ELEVATION_LOG], [0] * 8)
+        self.assertIsInstance(result, open_game.LauncherUpdateRequired)
         self.assertIsInstance(result, PermissionError)
         self.assertEqual(result.errno, errno.EACCES)
         self.assertIn("complete the official launcher update interactively", str(result))
@@ -143,6 +144,36 @@ class StarterElevationTests(unittest.TestCase):
         popen.assert_called_once()
         process.terminate.assert_called_once_with()
         process.wait.assert_called_once_with(timeout=5.0)
+
+    def test_elevation_ends_download_wait_but_new_payload_can_restart_it(self):
+        key = open_game.STARTER_LOG_XOR_KEY
+        download = bytes(value ^ key[i % len(key)] for i, value in
+                         enumerate(b"OnDownloadStarted: file:/game.diff")).hex()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result, _, popen, elapsed = self.run_startup(
+                root, [download, download + ELEVATION_LOG], [0] * 8)
+            self.assertIsInstance(result, open_game.LauncherUpdateRequired)
+            self.assertEqual(elapsed, 3)
+            popen.assert_called_once()
+            with patch.object(open_game, "STARTER_LOG_DIR", root):
+                (root / "starter-next.log").write_text(download, encoding="ascii")
+                current = open_game._starter_log_activity()
+                self.assertTrue(open_game._starter_is_downloading((), current))
+                self.assertIsNone(open_game._starter_elevation_block((), current))
+                newest = root / "starter-third.log"
+                for record, active in ((START_LOG[:5], False), (START_LOG, False), (START_LOG + download, True)):
+                    newest.write_text(record, encoding="ascii")
+                    self.assertIs(open_game._starter_is_downloading((), open_game._starter_log_activity()), active)
+
+    def test_rotated_log_progress_invalidates_earlier_elevation_even_if_partial(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(open_game, "STARTER_LOG_DIR", root):
+                (root / "starter-01.log").write_text(ELEVATION_LOG, encoding="ascii")
+                for data in (START_LOG, START_LOG[:5]):
+                    (root / "starter-02.log").write_text(data, encoding="ascii")
+                    self.assertIsNone(open_game._starter_elevation_block((), open_game._starter_log_activity()))
 
     def test_elevation_request_can_finish_and_produce_a_game_window(self):
         with tempfile.TemporaryDirectory() as temporary:
