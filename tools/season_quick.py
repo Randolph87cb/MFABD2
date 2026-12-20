@@ -8,7 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from chapter_collection import _entries, _one, _crop_text, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import _click, recognize_business_reward
@@ -29,6 +29,40 @@ def _asset_error(image, box, name):
                             np.asarray(ref.convert("RGB"), dtype=float)).mean())
 
 
+def _white_mask(image, threshold):
+    return (np.asarray(image.convert("RGB")).min(axis=2) > threshold).astype("uint8") * 255
+
+
+def _repeat_locked(image):
+    # The token artwork behind the white padlock changes between events.
+    with Image.open(ASSETS / "season-repeat-locked.png") as ref:
+        template = _white_mask(ref, 210)
+    actual = _white_mask(image.crop((2008, 199, 2037, 232)), 210)
+    return cv2.matchTemplate(actual, template, cv2.TM_CCOEFF_NORMED)[0, 0] >= .98
+
+
+def _event_currency(image, entries):
+    pattern = r"0|[1-9]\d{0,2}(?:,\d{3})*"
+    box = (1960, 35, 2040, 90)
+    fields = [e for e in entries if box[0] <= e[0] <= box[2] and box[1] <= e[1] <= box[3]]
+    if len(fields) > 1:
+        return None
+    value = _one(fields, pattern, box)
+    if value is not None:
+        return value
+    # Right-aligned amounts expand left with the pill. Require a gap wider
+    # than the digit spacing before the value, never OCR a fixed-width suffix.
+    mask = _white_mask(image.crop((1850, 45, 2028, 82)), 180)
+    columns = np.flatnonzero(mask.any(axis=0))
+    if not len(columns) or columns[-1] < mask.shape[1] - 8:
+        return None
+    starts = columns[np.diff(columns, prepend=-1) > 11]
+    if not len(starts):
+        return None
+    crop = ImageOps.expand(Image.fromarray(mask[:, starts[-1]:]), border=8)
+    return _crop_text(crop, (0, 0, crop.width, crop.height), pattern)
+
+
 def recognize_quick(image):
     if image.size != (2304, 1296):
         return "unknown", {}
@@ -37,7 +71,7 @@ def recognize_quick(image):
         if any(re.search(r"购买|充值|补充|不足|是否", text) for _, _, text, score in entries if score >= .55):
             return "unknown", {"error": "resource risk"}
         ap = _one(entries, r"([0-5])/5", (2080, 40, 2165, 90))
-        currency = _one(entries, r"0|[1-9]\d{0,2}(?:,\d{3})*", (1960, 35, 2040, 90))
+        currency = _event_currency(image, entries)
         if ap is None or currency is None:
             return "unknown", {"error": "complete AP/currency missing", "texts": entries}
         reading = {"ap": int(ap.group(1)), "currency": int(currency.group().replace(",", ""))}
@@ -46,7 +80,7 @@ def recognize_quick(image):
                 and _one(entries, "反复奖励", (1950, 135, 2120, 200))
                 and _one(entries, "通关奖励", (910, 280, 1080, 340))
                 and _one(entries, "快速战斗", (1240, 1150, 1480, 1230)) is None
-                and _asset_error(image, (2008, 199, 2037, 232), "season-repeat-locked.png") < 6
+                and _repeat_locked(image)
                 and np.mean(np.min(np.asarray(image.convert("RGB"))[49:73, 203:216], axis=2) > 210) > .20):
             return "locked", {**reading, "stage": int(stage.group(1)), "cleared": False}
         if (_one(entries, "快速战斗", (1060, 320, 1250, 370))
@@ -89,7 +123,9 @@ def recognize_quick(image):
 def _wait(hwnd, logger, label, states):
     def recognize(image):
         state, details = recognize_quick(image)
-        return state in states, {**details, "state": state}
+        # The previous locked stage can remain visible after selecting five.
+        target = state == "dialog" or details.get("stage") == 5
+        return state in states and target, {**details, "state": state}
     ok, image, details = _wait_for_season_recognition(hwnd, logger=logger, label=label, recognize=recognize)
     if not ok:
         raise RuntimeError(label + " unverified; no input retry")
@@ -149,17 +185,21 @@ def verify_source(first, second):
 
 
 def stage_five_point(image):
-    # Stylized stage digits do not produce reliable OCR. Match only their
-    # neutral stroke masks in the demonstrated list, excluding season art.
-    def mask(frame):
-        pixels = np.asarray(frame.convert("RGB"))
-        return ((pixels.min(2) > 100) & ((pixels.max(2).astype(int) - pixels.min(2)) < 35)).astype("uint8") * 255
-    for name, y in (("one", 175), ("five", 654)):
+    # The selected first row has a white digit and a blue glow. Keep its
+    # bright strokes separate from the dim, unselected number mask.
+    for name, y, thresholds in (("one", 175, ((100, .96), (190, .90))),
+                                ("five", 654, ((100, .96), (120, .95)))):
         with Image.open(ASSETS / f"season-stage-{name}-mask.png") as source:
             template = np.asarray(source.convert("L"))
-        actual = mask(image.crop((295, y - 45, 375, y + 45)))
-        if float(cv2.matchTemplate(actual, template, cv2.TM_CCOEFF_NORMED).max()) < .96:
-            raise RuntimeError("normal list 1/5 stroke identity unverified; no stage input")
+        crop = image.crop((295, y - 45, 375, y + 45))
+        for threshold, minimum in thresholds:
+            match = cv2.matchTemplate(_white_mask(crop, threshold), template, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (x, top) = cv2.minMaxLoc(match)
+            if (score >= minimum and abs(295 + x + template.shape[1] / 2 - 326) <= 3
+                    and abs(top + template.shape[0] / 2 - 45) <= 4):
+                break
+        else:
+            raise RuntimeError(f"normal list {name} stroke identity unverified; no stage input")
     return (326, 654)
 
 
@@ -202,7 +242,7 @@ def _navigate_normal_five(hwnd, image, home, logger):
         _click(hwnd, image, source_details["five_point"], "season_normal_five_selection", logger)
     image, first = _wait(hwnd, logger, "season-five-1", {"eligible", "locked"})
     image, second = _wait(hwnd, logger, "season-five-2", {"eligible", "locked"})
-    if (first["ap"], first["currency"], first["state"]) != (second["ap"], second["currency"], second["state"]):
+    if any(first.get(k) != second.get(k) for k in ("stage", "ap", "currency", "state")):
         raise RuntimeError("normal-5 source changed")
     if second.get("stage") != 5:
         raise RuntimeError("target stage differs from normal-5; no battle")

@@ -1466,6 +1466,26 @@ def recognize_entry_status(image: Image.Image) -> tuple[str, dict[str, Any]]:
     }
 
 
+def recognize_skin_draw_navigation(image: Image.Image) -> tuple[bool, dict[str, Any]]:
+    """Authorize only back navigation from the skin draw board, never its offers."""
+    if image.size != (2304, 1296):
+        return False, {}
+    arrow = np.asarray(image.crop((203, 49, 216, 73)).convert("RGB"))
+    if np.mean(arrow.min(axis=2) > 210) < .20:
+        return False, {"error": "back control obscured"}
+    groups = {
+        "title": {"region": (.14, .015, .13, .065), "labels": ("皮肤",)},
+        "cards": {"region": (.115, .11, .12, .31), "labels": ("皮肤幸运抽抽乐",)},
+        "controls": {"region": (.56, .40, .30, .10), "labels": ("查看概率", "跳过动画")},
+    }
+    texts, _, error = _recognize_label_groups(image, groups)
+    if error is not None:
+        return False, error
+    found = all(any(label in "".join(text.split()) for text in texts[name])
+                for name, group in groups.items() for label in group["labels"])
+    return found, {"texts": texts}
+
+
 def recognize_return_home_control(image: Image.Image) -> tuple[bool, dict[str, Any]]:
     """Recognize the fixed top-right H control used by returnable game scenes."""
     grouped_texts, matches, error = _recognize_label_groups(image, RETURN_HOME_LABEL_GROUPS)

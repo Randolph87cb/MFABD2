@@ -43,7 +43,9 @@ from free_gacha import (  # noqa: E402
 from game_text_recognition import (  # noqa: E402
     recognize_entry_status,
     recognize_return_home_control,
+    recognize_skin_draw_navigation,
 )
+from reward_flow import return_to_home  # noqa: E402
 from open_game import LauncherUpdateRequired, find_game_window, open_game  # noqa: E402
 from quick_hunt import (  # noqa: E402
     enter_quick_hunt,
@@ -1143,6 +1145,12 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                         logger.failure(reason)
                     return ok, reason
         if state == "unknown":
+            draw, draw_details = recognize_skin_draw_navigation(image)
+            if draw:
+                path = logger.save_image(image, f"step-{step:03d}-skin-draw.png")
+                logger.event(action="skin_draw_recovery", details=draw_details, screenshot=str(path))
+                return return_to_home(hwnd, logger=logger, recognize_source=recognize_skin_draw_navigation,
+                                      source_name="皮肤抽奖页面")
             season_state, season_details = recognize_season_navigation(image)
             if season_state != "unknown":
                 path = logger.save_image(image, f"step-{step:03d}-season-{season_state}.png")

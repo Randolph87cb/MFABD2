@@ -569,7 +569,7 @@ def run_settlement_batch(*, dry_run, log_root):
         home_image, balances, home_path = _home(hwnd, logger, "batch-home-before")
         image, details = _open(hwnd, logger)
         rows = hunt_rows(image, details["texts"])
-        if (rows and rows["狩猎场"] != 160) or compact_hunt_rows(details["texts"]) is not None:
+        if (rows and rows["狩猎场"] != 160) or compact_hunt_rows(details["texts"], business_only=True) is not None:
             ok, reason = return_from_settlement(hwnd, image, logger=logger)
             if not ok:
                 raise RuntimeError(reason)

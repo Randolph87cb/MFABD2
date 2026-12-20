@@ -15,6 +15,16 @@ import settlement_hunt as hunt
 
 
 class HuntRecoveryTests(unittest.TestCase):
+    def test_lower_hunts_do_not_hide_business_top_or_grant_hunt_permission(self):
+        titles = ["Lv.30餐馆营业额现状", "格鲁菲餐厅", "Lv.3渔笼收获情况",
+                  "玩法奖励", "任务奖励", "狩猎场", "哥布林遗迹"]
+        entries = [(430, 160 + 144 * index, title, .99) for index, title in enumerate(titles)]
+        self.assertTrue(settlement.business_at_top(None, entries))
+        self.assertIsNone(settlement.compact_hunt_rows(entries))
+        for invalid in (entries[1:], entries[:1] + entries[2:], entries[:3] + entries[4:],
+                        entries[:5] + [(430, 592, "狩猎场", .99)]):
+            self.assertIsNone(settlement.compact_hunt_rows(invalid, business_only=True))
+
     def test_background_text_and_merged_prompt_require_real_reward_controls(self):
         source = Path(__file__).parent / "fixtures/recognition/settlement-income-reward-2304x1296.png"
         entries = [(1150, 402, "REWARD", .99), (1150, 459, "获得2种", .99),

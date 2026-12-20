@@ -3388,15 +3388,18 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
 
         self.assertEqual(availability, "used")
 
-    def test_state_classification_reuses_one_ocr_pass_per_screenshot(self) -> None:
+    def test_state_classification_reuses_one_full_frame_and_rereads_only_ad_control(self) -> None:
         ocr_result = MagicMock(boxes=None, txts=None, scores=None)
         ocr_engine = MagicMock(return_value=ocr_result)
 
         with Image.open(FIXTURES / "gacha-page-3421x1927.png") as image:
             with patch("game_text_recognition._ocr_engine", return_value=ocr_engine):
                 classify_state(image)
-
-        self.assertEqual(ocr_engine.call_count, 1)
+            # A missed ad control must be isolated before trusting a visible home menu.
+            full, ad = [Image.fromarray(call.args[0]) for call in ocr_engine.call_args_list]
+            self.assertEqual(full, image.convert("RGB"))
+            self.assertEqual(ad, full.crop((round(full.width * .60), round(full.height * .10),
+                                            round(full.width * .85), round(full.height * .30))))
 
     def test_dark_animated_gacha_page_is_recognized_from_fixed_text(self) -> None:
         with Image.open(

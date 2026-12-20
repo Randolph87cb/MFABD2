@@ -594,9 +594,12 @@ def _wait_for_image(
     predicate: Callable[[Image.Image], bool],
     timeout: float = STEP_TIMEOUT,
     extend_loading: bool = True,
+    step_limit: float | None = None,
 ) -> tuple[bool, Image.Image]:
     started = time.monotonic()
     limit = started + MAX_NON_DOWNLOAD_WAIT
+    if step_limit is not None:
+        limit = min(limit, step_limit)
     deadline = min(started + timeout, limit)
     sample = 0
     while True:
@@ -717,6 +720,39 @@ def _return_to_activity_index(
     return True, current, reason
 
 
+def _same_regular_claim(before: Image.Image, current: Image.Image) -> bool:
+    """Permit a single free claim retry only on the same marked task detail."""
+    if before.size != current.size or not _is_activity_page(current)[0]:
+        return False
+
+    def source(frame):
+        kind, details = recognize_activity_kind(frame)
+        buttons = details.get("anchors", {}).get("regular_claim", [])
+        if kind != "regular" or len(buttons) != 1:
+            return None
+        badges = _visible_activity_badges(find_red_exclamation_badges(frame, ACTIVITY_LIST_BADGE_REGION))
+        if not badges:
+            return None
+        box = np.asarray(buttons[0]["box"])
+        x, y = box.mean(axis=0)
+        width, height = np.ptp(box, axis=0)
+        button = frame.crop((round(x - width), round(y - height), round(x + width), round(y + height)))
+        return (round(x), round(y), sorted(b["bounds"] for b in badges), button.tobytes())
+
+    original = source(before)
+    if original is None or source(current) != original:
+        return False
+    # Several cards can have identical task titles and buttons. Require the
+    # list and task panel to remain visually unchanged apart from animation.
+    if _activity_list_visual_progress(before, current)[0]:
+        return False
+    x, y, w, h = ACTIVITY_DETAIL_IDENTITY_REGION
+    box = (round(x * before.width), round(y * before.height),
+           round((x + w) * before.width), round((y + h) * before.height))
+    delta = np.abs(np.asarray(before.crop(box), dtype=float) - np.asarray(current.crop(box), dtype=float))
+    return float(np.mean(delta > 18)) < .005
+
+
 def _click_then_return(
     hwnd: int,
     image: Image.Image,
@@ -730,17 +766,24 @@ def _click_then_return(
     if dry_run:
         return True, image, f"dry-run planned {key}"
 
-    changed, current = _wait_for_image(
-        hwnd,
-        logger=logger,
-        label=f"{key}-effect",
-        predicate=lambda candidate: recognize_reward_overlay_labels(candidate)[0],
-        timeout=SETTLEMENT_TIMEOUT,
-    )
-    if not changed:
-        return False, current, (
-            f"{key}：点击后未在单步超时内识别到奖励结算，点击未确认生效"
+    label = f"{key}-effect-{time.time_ns()}"
+    step_limit = time.monotonic() + MAX_NON_DOWNLOAD_WAIT
+
+    def wait_effect(attempt):
+        return _wait_for_image(
+            hwnd, logger=logger, label=f"{label}-attempt-{attempt}",
+            predicate=lambda candidate: recognize_reward_overlay_labels(candidate)[0],
+            timeout=SETTLEMENT_TIMEOUT, step_limit=step_limit,
         )
+
+    changed, current = wait_effect(1)
+    if (not changed and key == "activity_regular_claim_all" and time.monotonic() < step_limit
+            and _same_regular_claim(image, current) and time.monotonic() < step_limit):
+        logger.event(action="retry_click", key=key, attempt=2, reason="unchanged marked task detail")
+        click_ratio_logged(hwnd, current, point, key=key, logger=logger, foreground=True)
+        changed, current = wait_effect(2)
+    if not changed:
+        return False, current, f"{key}：点击后未在单步超时内识别到奖励结算，点击未确认生效"
     return _return_to_activity_index(hwnd, current, logger=logger, dry_run=False)
 
 

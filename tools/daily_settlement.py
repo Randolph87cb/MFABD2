@@ -146,17 +146,16 @@ def hunt_rows(image, entries):
     return matching[0] if len(matching) == 1 else {}
 
 
-def compact_hunt_rows(entries):
-    """Completed hunts can move below the fold. Prove the new top by its neighbors."""
+def compact_hunt_rows(entries, *, business_only=False):
+    """Prove the top by its neighbors. Only business may ignore trailing hunts."""
     rows = _customer_scan_rows(entries)
     income = rows.get(TITLES["restaurant_income"])
     if income is None:
         return None
     visible = {title: rows[title] for title in HUNT_HEADINGS if title in rows}
-    if abs(income - 160) <= 4 and not visible:
+    if abs(income - 160) <= 4:
         hunts = {}
-    elif (abs(income - 304) <= 4 and set(visible) == {"圣石洞穴"}
-          and abs(visible["圣石洞穴"] - 160) <= 4):
+    elif abs(income - 304) <= 4 and abs(visible.get("圣石洞穴", 0) - 160) <= 4:
         hunts = {"圣石洞穴": 160}
     else:
         return None
@@ -171,11 +170,14 @@ def compact_hunt_rows(entries):
     if not any(abs(rows.get(title, 0) - next_y) <= 5
                for title in ("任务奖励", "玩法奖励", r"免费抽抽乐[一－—-]服装", r"免费抽抽乐[一－—-]装备")):
         return None
+    for title, y in visible.items():
+        if title not in hunts and (not business_only or y < next_y + 137):
+            return None
     return hunts
 
 
 def business_at_top(image, entries):
-    return compact_hunt_rows(entries) is not None or bool(hunt_rows(image, entries))
+    return compact_hunt_rows(entries, business_only=True) is not None or bool(hunt_rows(image, entries))
 
 
 def _customer_neighbors(entries, y):
@@ -233,6 +235,11 @@ def read_business_item(image, item, details, *, scrolled=False, customer_neighbo
             raise ValueError("customer context missing")
     else:
         timer = _crop_text(image, (490, round(y) + 23, 625, round(y) + 70), r"\d{2}:\d{2}:\d{2}")
+        if timer is None:
+            # A narrow leading digit can be detected twice in the 3x crop.
+            # Keep whitespace on both sides and require one complete reading.
+            crop = image.crop((485, round(y) + 23, 635, round(y) + 70)).resize((300, 94))
+            timer = _one(_entries(crop), r"\d{2}:\d{2}:\d{2}", (0, 0, crop.width, crop.height))
         if timer is None:
             raise ValueError("complete accumulation timer missing")
         hours, minutes, seconds = map(int, timer.group().split(":"))
@@ -737,7 +744,8 @@ def run_settlement_business(*, dry_run, log_root):
         image, details = opened
         claimed = []
         rows = hunt_rows(image, details["texts"])
-        reordered = rows.get("狩猎场", 160) != 160 or compact_hunt_rows(details["texts"]) is not None
+        reordered = (rows.get("狩猎场", 160) != 160
+                     or compact_hunt_rows(details["texts"], business_only=True) is not None)
         items = ("restaurant_income", "fishing_basket", "regular_customers") if reordered else ITEMS
         for item in items:
             if covered[item] or records[item] is not None:

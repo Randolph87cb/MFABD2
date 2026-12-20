@@ -1108,6 +1108,36 @@ class ActivityOcrTransitionTests(unittest.TestCase):
         self.assertTrue(ok)
         return_index.assert_called_once()
 
+    def test_only_unchanged_regular_claim_gets_one_foreground_retry(self) -> None:
+        before, current = Image.new("RGB", (1280, 720)), Image.new("RGB", (1280, 720))
+        for key, unchanged, attempts in (("activity_regular_claim_all", True, 2),
+                                         ("activity_regular_claim_all", False, 1),
+                                         ("activity_puzzle_unlock_all", True, 1)):
+            with self.subTest(key=key, unchanged=unchanged), \
+                    patch.object(activity_rewards, "_same_regular_claim", return_value=unchanged), \
+                    patch.object(activity_rewards, "_wait_for_image", return_value=(False, current)) as wait, \
+                    patch.object(activity_rewards, "click_ratio_logged") as click:
+                ok, _, _ = activity_rewards._click_then_return(
+                    123, before, (.5, .5), key=key, logger=MagicMock(), dry_run=False)
+                self.assertFalse(ok)
+                self.assertEqual((click.call_count, wait.call_count), (attempts, attempts))
+                if attempts == 2:
+                    self.assertIs(click.call_args.args[1], current)
+                    self.assertTrue(click.call_args.kwargs["foreground"])
+                    self.assertNotEqual(*(call.kwargs["label"] for call in wait.call_args_list))
+                    self.assertEqual(*(call.kwargs["step_limit"] for call in wait.call_args_list))
+
+    def test_regular_claim_does_not_retry_after_loading_exhausts_limit(self) -> None:
+        frame = Image.new("RGB", (1280, 720))
+        with patch.object(activity_rewards.time, "monotonic", side_effect=[0, 600]), \
+                patch.object(activity_rewards, "_wait_for_image", return_value=(False, frame)), \
+                patch.object(activity_rewards, "_same_regular_claim", return_value=True), \
+                patch.object(activity_rewards, "click_ratio_logged") as click:
+            ok, _, _ = activity_rewards._click_then_return(
+                123, frame, (.5, .5), key="activity_regular_claim_all", logger=MagicMock(), dry_run=False)
+        self.assertFalse(ok)
+        click.assert_called_once()
+
     def test_pixel_difference_helpers_are_not_part_of_activity_flow(self) -> None:
         self.assertFalse(hasattr(activity_rewards, "_content_difference"))
         self.assertFalse(hasattr(activity_rewards, "_detail_difference"))

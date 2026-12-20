@@ -65,7 +65,9 @@ class PassRewardEntryTests(unittest.TestCase):
             (True, pass_page, {"available": True}),
         ]
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "pass_rewards._recognize_actionable_home", return_value=(True, {})
+        ):
             ok, actual, reason, entered = pass_rewards._enter_with_logger(
                 123,
                 home,
@@ -76,6 +78,7 @@ class PassRewardEntryTests(unittest.TestCase):
         self.assertTrue(ok, reason)
         self.assertTrue(entered)
         self.assertIs(actual, pass_page)
+        self.assertTrue(all(call.kwargs["foreground"] for call in click.call_args_list))
         self.assertEqual(
             [entry.kwargs["key"] for entry in click.call_args_list],
             ["home_pass", "home_pass"],

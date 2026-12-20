@@ -16,6 +16,37 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class SeasonQuickTests(unittest.TestCase):
+    def test_stale_locked_stage_is_not_the_destination(self):
+        def wait(hwnd, *, recognize, **kwargs):
+            self.assertFalse(recognize("previous")[0])
+            ok, details = recognize("target")
+            return ok, "target", details
+
+        with patch.object(q, "_wait_for_season_recognition", side_effect=wait), \
+                patch.object(q, "recognize_quick", side_effect=[("locked", {"stage": 1}),
+                                                              ("locked", {"stage": 5})]):
+            frame, reading = q._wait(1, None, "season-five-1", {"eligible", "locked"})
+        self.assertEqual((frame, reading["stage"]), ("target", 5))
+
+    def test_highlighted_one_requires_five_and_lock_independently(self):
+        with Image.open(FIXTURES / "season-locked-1.png") as source:
+            frame = source.convert("RGB")
+        self.assertEqual(q.stage_five_point(frame), (326, 654))
+        self.assertTrue(q._repeat_locked(frame))
+        frame.paste("black", (2008, 199, 2037, 232))
+        self.assertFalse(q._repeat_locked(frame))
+        frame.paste("black", (295, 615, 375, 700))
+        with self.assertRaises(RuntimeError):
+            q.stage_five_point(frame)
+
+    def test_currency_reread_does_not_select_between_conflicting_values(self):
+        with Image.open(FIXTURES / "season-quick-eligible-2304x1296.png") as frame:
+            self.assertEqual(q._event_currency(frame, []).group(), "100")
+            entries = [(1990, 63, "0", .99), (2008, 63, "100", .99)]
+            self.assertIsNone(q._event_currency(frame, entries))
+        with Image.open(FIXTURES / "season-quick-exhausted-2304x1296.png") as frame:
+            self.assertEqual(q._event_currency(frame, []).group(), "1,100")
+
     def test_native_qualification_free_toggle_cost_exhausted_reward_and_adjacent(self):
         for name, state, ap, count, free in (("eligible", "eligible", 5, None, None),
                                             ("dialog-off", "dialog", 5, 1, False),

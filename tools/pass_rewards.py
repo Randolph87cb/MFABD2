@@ -19,6 +19,7 @@ from game_text_recognition import LabelRecognitionSession, _recognize_label_grou
 from home_notifications import detect_home_reward_notification, find_red_exclamation_badges
 from open_game import find_game_window
 from reward_flow import (
+    _recognize_actionable_home,
     click_ratio_logged,
     dismiss_reward_overlays,
     prepare_actionable_home,
@@ -742,6 +743,7 @@ def _enter_with_logger(
             key="home_pass",
             logger=logger,
             dry_run=dry_run,
+            foreground=True,
         )
         if dry_run:
             return True, image, "dry-run planned open pass reward list", True
@@ -753,7 +755,7 @@ def _enter_with_logger(
         )
         if opened:
             break
-        still_home, retry_home_details = recognize_home_labels(next_image)
+        still_home, retry_home_details = _recognize_actionable_home(next_image)
         still_marked = False
         retry_badge_details: dict[str, Any] = {"skipped": "home OCR not confirmed"}
         if still_home:

@@ -48,6 +48,37 @@ class RetainedFailureTests(unittest.TestCase):
 
 
 class NavigationTransitionTests(unittest.TestCase):
+    def test_skin_draw_recovery_only_backs_out_after_source_recheck(self):
+        frame = Image.new("RGB", (2304, 1296))
+        frame.paste("white", (203, 49, 210, 73))
+        words = {"title": ["皮肤 ?"], "cards": ["皮肤幸运抽抽乐"], "controls": ["查看概率", "跳过动画"]}
+        with patch("game_text_recognition._recognize_label_groups", return_value=(words, {}, None)):
+            self.assertTrue(daily.recognize_skin_draw_navigation(frame)[0])
+            covered = frame.copy()
+            covered.paste("black", (203, 49, 216, 73))
+            self.assertFalse(daily.recognize_skin_draw_navigation(covered)[0])
+            words["controls"].pop()
+            self.assertFalse(daily.recognize_skin_draw_navigation(frame)[0])
+
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh), tempfile.TemporaryDirectory() as tmp, \
+                    patch("open_game.find_game_window", return_value=123), \
+                    patch.object(daily, "safe_capture_client", return_value=frame), \
+                    patch.object(daily, "classify_state", return_value=("unknown", {})), \
+                    patch.object(daily, "recognize_settlement_page", return_value=("unknown", {})), \
+                    patch.object(daily, "recognize_cabin_navigation", return_value=("unknown", {})), \
+                    patch.object(daily, "_confirm_pass_reward_page", return_value=(False, {})), \
+                    patch.object(daily, "recognize_activity_navigation", return_value=(False, {})), \
+                    patch.object(daily, "recognize_skin_draw_navigation", side_effect=[(True, {}), (fresh, {})]), \
+                    patch.object(flow, "safe_capture_client", return_value=frame), \
+                    patch.object(flow, "_recognize_actionable_home", return_value=(False, {})), \
+                    patch.object(flow, "wait_for_recognition", return_value=(True, frame, {})), \
+                    patch.object(flow, "click_ratio_logged") as click:
+                ok, _ = daily.ensure_home(timeout=10, log_root=Path(tmp))
+                self.assertEqual(ok, fresh)
+                self.assertEqual([c.kwargs["key"] for c in click.call_args_list],
+                                 ["reward_back"] if fresh else [])
+
     def test_only_fresh_source_allows_one_retry(self):
         image = Image.new("RGB", (100, 60))
         for source in (True, False):

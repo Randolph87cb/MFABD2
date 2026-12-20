@@ -86,6 +86,7 @@ class HomeAdRecoveryTests(unittest.TestCase):
             for name, result in (("recognize_cabin_navigation", ("unknown", {})),
                                  ("_confirm_pass_reward_page", (False, {})),
                                  ("recognize_activity_navigation", (False, {})),
+                                 ("recognize_skin_draw_navigation", (False, {})),
                                  ("recognize_season_navigation", ("unknown", {})),
                                  ("recognize_return_home_control", (False, {})),
                                  ("recognize_entry_status", ("unknown", {}))):
@@ -108,7 +109,8 @@ class HomeAdRecoveryTests(unittest.TestCase):
         self.assertEqual(clicks, ["dismiss_overlay"])
 
     def test_alternating_unrecognized_artwork_cannot_extend_stall_deadline(self):
-        ok, reason, clicks = self.recover(["unknown", "gacha_animation", "unknown"], [0, 1, 2, 3, 11])
+        # The timeout diagnostic checks the absolute limit after the loop exits.
+        ok, reason, clicks = self.recover(["unknown", "gacha_animation", "unknown"], [0, 1, 2, 3, 11, 11])
         self.assertFalse(ok)
         self.assertIn("no progress", reason)
         self.assertEqual(clicks, [])
