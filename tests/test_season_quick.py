@@ -16,6 +16,33 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class SeasonQuickTests(unittest.TestCase):
+    def test_visible_quick_label_is_independent_of_lock_and_qualification(self):
+        # Combine existing UI regions to vary the lock, button and claimed
+        # rewards independently without changing the stage or the 5/5 AP.
+        with Image.open(FIXTURES / "season-quick-eligible-2304x1296.png") as source, \
+                Image.open(FIXTURES / "season-quick-exhausted-2304x1296.png") as exhausted, \
+                Image.open(FIXTURES / "season-quick-uncleared-2304x1296.png") as uncleared:
+            frame = source.convert("RGB")
+            button = (1130, 1150, 1570, 1230)
+            lock = (2008, 199, 2037, 232)
+            rewards = (2000, 335, 2115, 695)
+            frame.paste(exhausted.crop(button), button)
+            self.assertEqual(q._quick_button_state(frame), "disabled")
+            entries = q._entries(frame)
+            with patch.object(q, "_entries", return_value=entries):
+                self.assertEqual(q.recognize_quick(frame)[0], "unknown")
+                frame.paste(uncleared.crop(lock), lock)
+                self.assertEqual(q.recognize_quick(frame)[0], "unknown")  # lock vs three checks
+                frame.paste(uncleared.crop(rewards), rewards)
+                state, details = q.recognize_quick(frame)
+                self.assertEqual((state, details["stage"], details["ap"]), ("locked", 5, 5))
+                self.assertFalse(details["cleared"])
+                frame.paste(source.crop(button), button)
+                self.assertEqual(q.recognize_quick(frame)[0], "unknown")  # lock vs enabled
+                frame.paste(exhausted.crop(button), button)
+                frame.paste("black", lock)
+                self.assertEqual(q.recognize_quick(frame)[0], "unknown")  # dim alone
+
     def test_stale_locked_stage_is_not_the_destination(self):
         def wait(hwnd, *, recognize, **kwargs):
             self.assertFalse(recognize("previous")[0])

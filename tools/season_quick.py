@@ -41,6 +41,17 @@ def _repeat_locked(image):
     return cv2.matchTemplate(actual, template, cv2.TM_CCOEFF_NORMED)[0, 0] >= .98
 
 
+def _quick_button_state(image):
+    # Both enabled and disabled buttons retain the same OCR label. Inspect
+    # the fill around it, excluding the chevron and rounded ends.
+    fill = np.asarray(image.crop((1220, 1170, 1510, 1210)).convert("L"))
+    if np.mean(fill >= 180) >= .80:
+        return "enabled"
+    if np.mean((fill >= 60) & (fill <= 120)) >= .90:
+        return "disabled"
+    return "unknown"
+
+
 def _event_currency(image, entries):
     pattern = r"0|[1-9]\d{0,2}(?:,\d{3})*"
     box = (1960, 35, 2040, 90)
@@ -75,14 +86,6 @@ def recognize_quick(image):
         if ap is None or currency is None:
             return "unknown", {"error": "complete AP/currency missing", "texts": entries}
         reading = {"ap": int(ap.group(1)), "currency": int(currency.group().replace(",", ""))}
-        stage = _one(entries, r"普通战斗([1-9]\d*)", (1070, 135, 1260, 200))
-        if (stage and _one(entries, "普通战斗", (340, 30, 490, 90))
-                and _one(entries, "反复奖励", (1950, 135, 2120, 200))
-                and _one(entries, "通关奖励", (910, 280, 1080, 340))
-                and _one(entries, "快速战斗", (1240, 1150, 1480, 1230)) is None
-                and _repeat_locked(image)
-                and np.mean(np.min(np.asarray(image.convert("RGB"))[49:73, 203:216], axis=2) > 210) > .20):
-            return "locked", {**reading, "stage": int(stage.group(1)), "cleared": False}
         if (_one(entries, "快速战斗", (1060, 320, 1250, 370))
                 and _one(entries, "普通战斗5", (1070, 370, 1250, 410))
                 and _one(entries, "仅使用免费活动AP", (770, 405, 1080, 450))
@@ -100,12 +103,23 @@ def recognize_quick(image):
             if on == off:
                 return "unknown", {"error": "free AP switch unverified"}
             return "dialog", {**reading, "count": int(count.group(1)), "cost": int(cost.group()), "free_only": on}
-        if (not _one(entries, "普通战斗", (340, 30, 490, 90))
-                or not _one(entries, "普通战斗5", (1070, 135, 1260, 200))
+        stage = _one(entries, r"普通战斗([1-9]\d*)", (1070, 135, 1260, 200))
+        if (not stage or not _one(entries, "普通战斗", (340, 30, 490, 90))
                 or not _one(entries, "反复奖励", (1950, 135, 2120, 200))
                 or not _one(entries, "通关奖励", (910, 280, 1080, 340))
-                or not _one(entries, "快速战斗", (1240, 1150, 1480, 1230))):
+                or np.mean(_white_mask(image.crop((203, 49, 216, 73)), 210) > 0) <= .20
+                or any(text in {"确认", "取消"} for _, _, text, score in entries if score >= .55)):
             return "unknown", {"texts": entries}
+        locked = bool(_repeat_locked(image))
+        quick = _one(entries, "快速战斗", (1240, 1150, 1480, 1230))
+        button = _quick_button_state(image) if quick else "missing"
+        reading.update(stage=int(stage.group(1)), repeat_locked=locked, quick_button=button)
+        if not quick:
+            if locked and _one(entries, "自动战斗", (1960, 1205, 2140, 1260)):
+                return "locked", {**reading, "cleared": False}
+            return "unknown", {**reading, "error": "battle controls unverified"}
+        if reading["stage"] != 5 or button == "unknown":
+            return "unknown", {**reading, "error": "normal-5 quick control unverified"}
         # Three demonstrated claimed badges prove existing qualification.
         scores = []
         for index, y in enumerate((339, 465, 590), 1):
@@ -113,9 +127,17 @@ def recognize_quick(image):
                 template = np.asarray(source.convert("RGB"))
             region = np.asarray(image.convert("RGB").crop((2048, y, 2110, y + 58)))
             scores.append(float(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED).max()))
+        reading["scores"] = scores
+        if locked:
+            if button == "disabled" and min(scores) < .96:
+                return "locked", {**reading, "cleared": False}
+            return "unknown", {**reading, "error": "repeat lock conflicts with quick battle evidence"}
         if min(scores) < .96:
-            return "unknown", {"error": "all three prior clear rewards not verified", "scores": scores}
-        return "eligible", {**reading, "stage": 5, "cleared": True, "scores": scores}
+            return "unknown", {**reading, "error": "all three prior clear rewards not verified"}
+        # A previously cleared stage is also dimmed after spending the last AP.
+        if reading["ap"] and button != "enabled":
+            return "unknown", {**reading, "error": "quick battle disabled despite available AP"}
+        return "eligible", {**reading, "cleared": True}
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
 
@@ -242,7 +264,7 @@ def _navigate_normal_five(hwnd, image, home, logger):
         _click(hwnd, image, source_details["five_point"], "season_normal_five_selection", logger)
     image, first = _wait(hwnd, logger, "season-five-1", {"eligible", "locked"})
     image, second = _wait(hwnd, logger, "season-five-2", {"eligible", "locked"})
-    if any(first.get(k) != second.get(k) for k in ("stage", "ap", "currency", "state")):
+    if any(first.get(k) != second.get(k) for k in ("stage", "ap", "currency", "state", "quick_button")):
         raise RuntimeError("normal-5 source changed")
     if second.get("stage") != 5:
         raise RuntimeError("target stage differs from normal-5; no battle")
