@@ -141,8 +141,13 @@ def cabin_entry_point(image):
     region = np.asarray(image.convert("RGB").crop((left, top, round(x + 65), round(y - 20))))
     with Image.open(Path(__file__).parent / "assets/cabin-home-icon.png") as source:
         template = np.min(np.asarray(source.convert("RGB")), axis=2) > 210
-    mask = np.min(region, axis=2) > 210
-    scores = cv2.matchTemplate(mask.astype("uint8"), template.astype("uint8"), cv2.TM_CCOEFF_NORMED)
+    # Bright artwork shows through the translucent button. Isolate the white
+    # strokes again, keeping competing locations from both masks for rejection.
+    white = np.min(region, axis=2)
+    scores = np.maximum.reduce([
+        cv2.matchTemplate((white > cutoff).astype("uint8"), template.astype("uint8"), cv2.TM_CCOEFF_NORMED)
+        for cutoff in (210, 230)
+    ])
     _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
     rows, columns = np.where(scores >= .90)
     if score < .90 or any(abs(px - dx) > 15 or abs(py - dy) > 15 for px, py in zip(columns, rows)):

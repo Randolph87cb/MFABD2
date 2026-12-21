@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 
 from chapter_collection import _entries, _one, _crop_text, _write_record, game_day_key, GAME_ZONE
 from daily_settlement import _bright, _open, _click, _wait, recognize_settlement_page
-from free_gacha import RunLogger, safe_capture_client, classify_state
+from free_gacha import RunLogger, _click_ratio, safe_capture_client, classify_state
 from open_game import find_game_window
 from receipt_scope import ReceiptBlocked, require_receipt_day
 
@@ -181,6 +181,22 @@ def leave_arena_setup(hwnd, image, state, logger):
     return image
 
 
+def _arena_arrival(frame, *, allow_reward):
+    state, evidence = classify_state(frame)
+    details = {"state": state}
+    if state != "reward_overlay":
+        return state == "arena_lobby", details
+
+    # The shared overlay classifier also accepts a return hint alone. Only
+    # dismiss a season result with complete labels in both of its text regions.
+    texts = evidence.get("reward_overlay_text", {}).get("texts", {})
+    details["reward_texts"] = texts
+    title = any("赛季奖励" in "".join(text.split()) for text in texts.get("header", ()))
+    footer = any(hint in "".join(text.split()) for text in texts.get("footer", ())
+                 for hint in ("点击画面即可返回", "奖励已发放至背包"))
+    return allow_reward and title and footer, details
+
+
 def _enter(hwnd, logger, dry_run):
     image = safe_capture_client(hwnd, logger=logger)
     state = classify_state(image)[0]
@@ -194,7 +210,11 @@ def _enter(hwnd, logger, dry_run):
     _click(hwnd, image, (209, 301), "arena_challenge_tab", logger)
     image, details = _wait(hwnd, logger, "arena-challenge-hub", recognize_challenge_row)
     _click(hwnd, image, (2050, 186), "arena_challenge_entry", logger)
-    image, _ = _wait(hwnd, logger, "arena-lobby", lambda frame: (classify_state(frame)[0] == "arena_lobby", {}))
+    image, details = _wait(hwnd, logger, "arena-lobby", lambda frame: _arena_arrival(frame, allow_reward=True))
+    if details["state"] == "reward_overlay":
+        _click_ratio(hwnd, image, "reward_overlay_dismiss", dry_run=False, logger=logger)
+        image, _ = _wait(hwnd, logger, "arena-lobby-after-reward",
+                         lambda frame: _arena_arrival(frame, allow_reward=False))
     return image
 
 

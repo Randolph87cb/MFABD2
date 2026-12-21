@@ -22,6 +22,21 @@ FIXTURES = Path(__file__).parent / "fixtures" / "recognition"
 
 
 class CabinRecognitionTests(unittest.TestCase):
+    def test_entry_tracks_bright_house_and_rejects_competing_locations_across_masks(self):
+        with Image.open(FIXTURES / "cabin-entry-unchanged-home.png") as source:
+            home = source.convert("RGB")
+        house = home.crop((169, 156, 228, 210))
+        bright = Image.blend(house, Image.new("RGB", house.size, "white"), .60)
+        dim = house.point(lambda value: min(value, 225))
+        home.paste("black", (130, 125, 270, 213))
+        home.paste(bright, (136, 156))
+        self.assertEqual(weekly_cabin.cabin_entry_point(home), (165, 183))
+        home.paste(dim, (199, 156))
+        with self.assertRaisesRegex(RuntimeError, "房形图标"):
+            weekly_cabin.cabin_entry_point(home)
+        home.paste("black", (136, 156, 195, 210))
+        self.assertEqual(weekly_cabin.cabin_entry_point(home), (228, 183))
+
     def test_fourth_cabin_native_frames_and_ambiguous_identity(self):
         for name, expected, count in (
             ("ready", "like_ready", 1084),

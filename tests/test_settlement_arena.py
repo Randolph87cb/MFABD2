@@ -15,6 +15,51 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class ArenaTests(unittest.TestCase):
+    def test_arrival_requires_season_title_and_complete_footer_before_dismissal(self):
+        with Image.open(FIXTURES / "arena-season-reward-overlay-2567x1446.png") as overlay:
+            self.assertTrue(a._arena_arrival(overlay, allow_reward=True)[0])
+        for header, footer in (("REWARD", "点击画面即可返回"), ("赛季奖", "点击画面即可返回"),
+                               ("赛季奖励", "点击画面即可"), ("赛季奖励", "")):
+            evidence = {"reward_overlay_text": {"texts": {"header": [header], "footer": [footer]}}}
+            with self.subTest(header=header, footer=footer), patch.object(
+                    a, "classify_state", return_value=("reward_overlay", evidence)):
+                self.assertFalse(a._arena_arrival(None, allow_reward=True)[0])
+
+    def test_challenge_dismisses_once_and_only_hands_off_a_verified_lobby(self):
+        texts = {"header": ["赛季奖励"], "footer": ["点击画面即可返回。"]}
+        states = {"home": ("real_home", {}), "loading": ("loading", {}),
+                  "overlay": ("reward_overlay", {"reward_overlay_text": {"texts": texts}}),
+                  "lobby": ("arena_lobby", {}), "unknown": ("unknown", {})}
+
+        def wait(hwnd, logger, label, recognize):
+            if label == "arena-challenge-hub":
+                return "hub", {}
+            for frame in frames:
+                found, details = recognize(frame)
+                if found:
+                    return frame, details
+            raise RuntimeError("unverified")
+
+        for sequence in (["lobby"], ["loading", "overlay", "overlay", "unknown", "lobby"],
+                         ["overlay", "unknown"], ["overlay", "overlay"]):
+            frames = iter(sequence)
+            with self.subTest(sequence=sequence), patch.object(a, "safe_capture_client", return_value="home"), \
+                    patch.object(a, "classify_state", side_effect=states.__getitem__), \
+                    patch.object(a, "_open", return_value=("settlement", {})), \
+                    patch.object(a, "_wait", side_effect=wait), patch.object(a, "_click") as click, \
+                    patch.object(a, "_click_ratio") as dismiss:
+                if "lobby" in sequence:
+                    self.assertEqual(a._enter(1, None, False), "lobby")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unverified"):
+                        a._enter(1, None, False)
+                self.assertEqual([call.args[3] for call in click.call_args_list],
+                                 ["arena_challenge_tab", "arena_challenge_entry"])
+                if "overlay" in sequence:
+                    dismiss.assert_called_once_with(1, "overlay", "reward_overlay_dismiss", dry_run=False, logger=None)
+                else:
+                    dismiss.assert_not_called()
+
     def test_native_new_free_toggle_is_separate_from_auto_skip(self):
         readings = []
         for name, free in (("dialog-on", True), ("dialog-off", False)):
