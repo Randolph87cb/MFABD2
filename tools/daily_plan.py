@@ -15,6 +15,7 @@ FAST_PRESET = "fast"
 DETAILED_PRESET = "detailed"
 DAILY_PRESETS = (FAST_PRESET, DETAILED_PRESET)
 REWARD_RECHECK_PHASE_IDS = frozenset({"task_rewards", "activity_rewards", "pass_rewards", "mail_rewards"})
+RECHECK_PHASE_IDS = REWARD_RECHECK_PHASE_IDS | {"arena"}
 
 IMPLEMENTED = "implemented"
 PARTIAL = "partial"
@@ -150,7 +151,7 @@ _STAGES = (
         name="竞技场",
         availability=IMPLEMENTED,
         unavailable_reason=None,
-        safety_gate="仅消耗可识别的免费竞技场次数，并必须验证战斗结算或可安全退出状态。",
+        safety_gate="每轮重读竞技场免费次数，仅用免费酒，确认余量为零并返回主页。禁止购买或补充。",
         current_runners=("settlement_arena.run_settlement_arena",),
     ),
     _StageDefinition(

@@ -257,7 +257,9 @@ def completion_report(project_root: Path) -> dict[str, Any]:
     incomplete = [
         phase_id for phase_id, status in statuses.items() if status not in FINISHED_STATUSES
     ]
-    receipt_blocked = [phase for phase in incomplete if (phases.get(phase) or {}).get("repairable") is False]
+    # Older runs marked arena failures as requiring historical receipts.
+    receipt_blocked = [phase for phase in incomplete
+                       if phase != "arena" and (phases.get(phase) or {}).get("repairable") is False]
     return {
         "complete": not incomplete,
         "game_day": state.get("game_day"),

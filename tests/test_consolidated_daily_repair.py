@@ -34,14 +34,14 @@ class ScopedReceiptTests(unittest.TestCase):
                         settlement.batch_covers("free_gacha")
             self.assertEqual(path.read_bytes(), before)
 
-    def test_arena_prior_intent_requires_full_or_replenished_free_wine(self):
-        for wine, open_prep in ((39, False), (40, True), (45, False), (46, True)):
+    def test_arena_accepts_any_positive_live_free_wine(self):
+        for wine in (1, 39, 40, 52):
             with self.subTest(wine=wine), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 old = root / "2026-12-05.json"
                 old.write_text(json.dumps(dict(version=1, game_day="2026-12-05", status="action_pending",
-                                               before={"wine": 45})))
-                with (patch.object(arena, "STATE_ROOT", root),
+                                               before={"wine": 53})))
+                with (patch.object(arena, "STATE_ROOT", root, create=True),
                       patch.object(arena, "game_day_key", return_value="2026-12-17"),
                       patch.object(arena, "find_game_window", return_value=1),
                       patch.object(arena, "_enter"),
@@ -51,7 +51,7 @@ class ScopedReceiptTests(unittest.TestCase):
                       patch("daily_arena.enter_battle_prep", return_value=(False, "test stops at preparation")) as prep):
                     ok, reason = arena.run_settlement_arena(dry_run=False, log_root=root / "log")
                 self.assertFalse(ok)
-                self.assertEqual(prep.called, open_prep, reason)
+                self.assertTrue(prep.called, reason)
                 self.assertFalse((root / "2026-12-17.json").exists())
 
     def test_missing_legacy_season_proof_does_not_authorize_partial_ap(self):
@@ -271,7 +271,7 @@ class ScopedReceiptTests(unittest.TestCase):
                 summary = root / "summary.json"
                 summary.write_text(json.dumps({"reached_end": reached_end}))
                 args = supervisor.build_parser().parse_args(["--project-root", temporary, "--codex-path", "codex.cmd"])
-                report = {"complete": False, "incomplete": ["arena"], "receipt_blocked": ["arena"]}
+                report = {"complete": False, "incomplete": ["season_activity"], "receipt_blocked": ["season_activity"]}
                 with (patch.object(supervisor.time, "time", return_value=0),
                       patch.object(supervisor, "prune_old_logs", return_value=[]),
                       patch.object(supervisor, "git_status", return_value=(True, "")),

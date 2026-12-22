@@ -43,7 +43,7 @@ class SettlementRepairTests(unittest.TestCase):
         self.assertEqual(click.call_count, 1)
         self.assertEqual(click.call_args.args[2], "arena_repeat_result_close")
         verify = click.call_args.kwargs["verify"]
-        for state in ("unknown", "loading", "arena_battle_prep", "arena_lobby"):
+        for state in ("unknown", "loading", "arena_battle_prep"):
             self.assertFalse(verify(state, image))
         self.assertTrue(verify("arena_victory_result", image))
 
@@ -65,7 +65,7 @@ class SettlementRepairTests(unittest.TestCase):
         self.assertGreater(clock[0], 300)
         self.assertEqual(click.call_args.args[2], "arena_repeat_result_close")
 
-    def test_lobby_without_repeat_evidence_is_pending_without_more_input(self):
+    def test_lobby_without_repeat_hands_off_to_live_balance_without_input(self):
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(arena, "find_game_window", return_value=123), \
                 patch.object(arena, "safe_capture_client", return_value=Image.new("RGB", (100, 60))), \
@@ -73,9 +73,26 @@ class SettlementRepairTests(unittest.TestCase):
                 patch.object(arena, "click_with_fixed_retry") as click:
             ok, reason = arena.wait_and_close_repeat_result(
                 dry_run=False, log_root=Path(temporary), require_repeat=True)
-        self.assertFalse(ok)
-        self.assertIn("pending, no replay", reason)
+        self.assertTrue(ok, reason)
+        self.assertIn("arena_lobby", reason)
         click.assert_not_called()
+
+    def test_only_advancing_battles_extend_the_step_deadline(self):
+        for progress, expected in (([1, 2, 3], True), ([1, 1, 1], False)):
+            clock = [0.]
+            def capture(*args, **kwargs):
+                clock[0] += 320
+                return Image.new("RGB", (100, 60))
+            with (self.subTest(progress=progress), tempfile.TemporaryDirectory() as temporary,
+                  patch.object(arena, "find_game_window", return_value=123),
+                  patch.object(arena, "safe_capture_client", side_effect=capture),
+                  patch.object(arena.time, "monotonic", side_effect=lambda: clock[0]),
+                  patch.object(arena.time, "sleep"),
+                  patch.object(arena, "_battle_number", side_effect=progress),
+                  patch.object(arena, "classify_state", side_effect=[("unknown", {})] * 3 + [("arena_lobby", {})])):
+                ok, reason = arena.wait_and_close_repeat_result(
+                    dry_run=False, log_root=Path(temporary), require_repeat=True, battle_count=3)
+                self.assertEqual(ok, expected, reason)
 
     def test_recovery_closes_result_leaves_and_returns_home_without_battle(self):
         image = Image.new("RGB", (100, 60))

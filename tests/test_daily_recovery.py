@@ -82,7 +82,17 @@ class DailyRecoveryTests(unittest.TestCase):
         self.assertEqual(first_calls, list(daily.CURRENT_PHASE_IDS))
         rewards = [phase for phase in daily.CURRENT_PHASE_IDS if phase in REWARD_RECHECK_PHASE_IDS]
         self.assertEqual(second_calls, ["arena"] + rewards)
-        self.assertEqual(third_calls, rewards)
+        self.assertEqual(third_calls, ["arena"] + rewards)
+
+    def test_legacy_arena_failure_is_repairable_without_reopening_other_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def execute(phase, **kwargs):
+                if phase in {"arena", "season_activity"}:
+                    raise daily.DailyRunError("old receipt", repairable=False)
+                return "completed"
+            self.run_offline(root, execute)
+            self.assertEqual(completion_report(root)["receipt_blocked"], ["season_activity"])
 
     def test_failed_draw_resume_requires_home_before_batch_and_retains_failure_if_blocked(self):
         def execute(phase, **kwargs):

@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import unittest
@@ -128,53 +127,43 @@ class ArenaTests(unittest.TestCase):
                 patch.object(daily, "safe_capture_client", return_value=dialog), \
                 patch.object(daily, "classify_state", return_value=("arena_auto_battle_dialog", {})), \
                 patch.object(a, "classify_state", side_effect=classify), patch.object(a, "_wait", side_effect=wait), \
-                patch.object(a, "_click") as click, patch.object(a, "_write_record") as write, \
+                patch.object(a, "_click") as click, \
                 patch.object(daily, "return_arena_home") as home:
             self.assertTrue(daily.ensure_home(timeout=60, log_root=Path(folder))[0])
             self.assertEqual([c.args[3] for c in click.call_args_list], ["arena_cancel_setup", "arena_leave_prep"])
             self.assertIs(home.call_args.args[1], lobby)
-            write.assert_not_called()
             prep.paste("black", (120, 40, 155, 95))
             click.reset_mock()
             home.reset_mock()
             self.assertFalse(daily.ensure_home(timeout=60, log_root=Path(folder))[0])
             self.assertEqual([c.args[3] for c in click.call_args_list], ["arena_cancel_setup"])
             home.assert_not_called()
-            write.assert_not_called()
 
-    def test_wrong_currency_multiple_battles_and_unresolved_never_dispatch(self):
+    def test_wrong_currency_inconsistent_cost_or_excess_count_never_dispatch(self):
         image = Image.open(FIXTURES / "settlement-arena-dialog-on-2304x1296.png").convert("RGB")
         image.paste((0, 150, 220), (1280, 974, 1302, 1004))
         with self.assertRaises(ValueError):a.read_dialog(image)
         source = dict(free_only=True, count=1, cost=1, wine=46, multiplier=1)
-        for change in ({"count": 2}, {"cost": 2}, {"wine": 0}, {"free_only": False}):
+        for change in ({"count": 0}, {"cost": 2}, {"count": 47}, {"wine": 0}, {"free_only": False}):
             with self.subTest(change=change), self.assertRaises(RuntimeError):a.verify_source({**source, **change}, {**source, **change})
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); path = root / "state/2026-12-03.json";path.parent.mkdir()
-            path.write_text(json.dumps(dict(version=1, game_day="2026-12-03", status="action_pending")), encoding="utf-8")
-            with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "game_day_key", return_value="2026-12-03"), patch.object(a, "_click") as click, patch.object(a, "_enter") as entry:
-                ok, reason = a.run_settlement_arena(dry_run=False, log_root=root / "pending")
-                self.assertFalse(ok);self.assertIn("pending", reason);click.assert_not_called();entry.assert_not_called()
-            with patch.object(a, "_load", return_value={"status": "completed"}), patch.object(a, "_enter") as entry:
-                self.assertTrue(a.run_settlement_arena(dry_run=False, log_root=root / "completed")[0]);entry.assert_not_called()
 
     def test_empty_wine_returns_home_without_battle_or_journal(self):
         image = Image.new("RGB", (2304, 1296))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "find_game_window", return_value=1), \
+            with patch.object(a, "find_game_window", return_value=1), \
                     patch.object(a, "_enter", return_value=image), patch.object(a, "safe_capture_client", return_value=image), \
                     patch.object(a, "read_lobby", return_value={"wine": 0, "tokens": 10}), \
                     patch.object(a, "return_arena_home", return_value=image) as home, patch.object(a, "_click") as click:
                 ok, reason = a.run_settlement_arena(dry_run=False, log_root=root / "empty")
-                self.assertTrue(ok);self.assertTrue(reason.startswith("skipped:"));home.assert_called_once();click.assert_not_called()
+                self.assertTrue(ok);self.assertIn("used=0, remaining=0", reason);home.assert_called_once();click.assert_not_called()
                 self.assertFalse((root / "state").exists())
 
     def test_free_toggle_uses_detected_point_and_cannot_start_without_confirmation(self):
         image = Image.new("RGB", (2304, 1296))
         options = dict(free_only=False, count=1, cost=1, wine=46, multiplier=1,
                        free_point=(1565, 338), start_point=(1228, 976))
-        with tempfile.TemporaryDirectory() as folder, patch.object(a, "STATE_ROOT", Path(folder) / "state"), \
+        with tempfile.TemporaryDirectory() as folder, \
                 patch.object(a, "find_game_window", return_value=1), patch.object(a, "_enter", return_value=image), \
                 patch.object(a, "safe_capture_client", return_value=image), \
                 patch.object(a, "read_lobby", return_value={"wine": 46, "tokens": 10}), \
@@ -188,44 +177,48 @@ class ArenaTests(unittest.TestCase):
             self.assertFalse(wait.call_args.args[3](image)[0])
             click.assert_called_once()
             self.assertEqual(click.call_args.args[2:4], (options["free_point"], "arena_new_free_only"))
-            self.assertFalse(a.STATE_ROOT.exists())
 
-    def test_one_battle_journal_and_missing_result_or_wrong_deduction_never_replays(self):
-        image = Image.new("RGB", (2304, 1296))
-        for failure in (None, "result", "deduction", "day", "reserve"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                if failure == "reserve":
-                    path = root / "state/2026-12-04.json";path.parent.mkdir();path.write_text("{}", encoding="utf-8")
-                before = {"wine": 46, "tokens": 12462};after = {"wine": 44 if failure == "deduction" else 45, "tokens": 12471}
-                days = ["2026-12-04", "2026-12-04", "2026-12-05"] if failure == "day" else None
-                with patch.object(a, "STATE_ROOT", root / "state"), patch.object(a, "_load", return_value=None), \
-                        patch.object(a, "game_day_key", side_effect=days, return_value="2026-12-04"), patch.object(a, "find_game_window", return_value=1), \
-                        patch.object(a, "_enter", return_value=image), patch.object(a, "safe_capture_client", return_value=image), \
-                        patch.object(a, "read_lobby", side_effect=[before, before, after, after]), \
-                        patch.object(a, "read_dialog", return_value=dict(free_only=True, count=1, cost=1, wine=46,
-                                     multiplier=1, free_point=(1565, 338), start_point=(1228, 976))), \
-                        patch("daily_arena.enter_battle_prep", return_value=(True, "prepared")), patch("daily_arena.open_auto_battle", return_value=(True, "dialog")), \
-                        patch("daily_arena.wait_and_close_repeat_result", return_value=(True, "result")), \
-                        patch.object(a, "_wait", side_effect=RuntimeError("actual result missing") if failure == "result" else None, return_value=(image, {})), \
-                        patch("daily_arena.leave_arena_victory", return_value=(True, "left")), patch("daily_arena.confirm_optional_rank_change", return_value=(True, "lobby")), \
-                        patch.object(a, "classify_state", return_value=("unknown" if failure == "result" else "arena_victory_result", {})), \
-                        patch.object(a, "return_arena_home", return_value=image), patch.object(a, "_click") as click:
-                    ok, reason = a.run_settlement_arena(dry_run=False, log_root=root / "first")
-                    self.assertEqual(ok, failure is None, reason)
-                    self.assertEqual([c.args[3] for c in click.call_args_list].count("arena_one_free_battle"), 0 if failure in {"day", "reserve"} else 1)
-                    if click.called:
-                        self.assertEqual(click.call_args.args[2], (1228, 976))
-                    if failure != "reserve":
-                        value = json.loads((root / "state/2026-12-04.json").read_text(encoding="utf-8"))
-                        self.assertEqual(value["status"], "action_pending" if failure else "completed")
-                if failure not in {None, "reserve"}:
-                    with patch.object(a, "STATE_ROOT", root / "state"), \
-                            patch.object(a, "game_day_key", return_value="2026-12-04"), \
-                            patch.object(a, "find_game_window") as window, patch.object(a, "_click") as click:
-                        self.assertFalse(a.run_settlement_arena(dry_run=False, log_root=root / "retry")[0])
-                    window.assert_not_called()
-                    click.assert_not_called()
+
+    def test_live_balance_drives_batches_until_zero(self):
+        image = Image.new("RGB", (100, 60))
+        def options(wine, count):
+            return dict(free_only=True, count=count, cost=1, wine=wine, multiplier=1,
+                        free_point=(1565, 338), max_point=(1480, 778), start_point=(1228, 976))
+
+        def wait(hwnd, logger, label, recognize):
+            self.assertFalse(recognize(image)[0])
+            found, details = recognize(image)
+            self.assertTrue(found)
+            return image, details
+
+        for failure in (None, "day", "unstable", "paid", "stalled", "result"):
+            balances = [52, 52, 2, 2, 0, 0] if failure != "stalled" else [52] * 4
+            dialogs = [options(52, 1), options(52, 1), options(52, 52), options(52, 52)] + [options(2, 2)] * 2
+            if failure == "unstable":
+                dialogs[3] = options(52, 51)
+            if failure == "paid":
+                dialogs[2]["free_only"] = dialogs[3]["free_only"] = False
+            with (self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary,
+                  patch.object(a, "game_day_key", side_effect=[1, 2 if failure == "day" else 1, 1]),
+                  patch.object(a, "find_game_window", return_value=1),
+                  patch.object(a, "_enter", return_value=image),
+                  patch.object(a, "safe_capture_client", return_value=image),
+                  patch.object(a, "read_lobby", side_effect=[dict(wine=n, tokens=100) for n in balances]),
+                  patch.object(a, "read_dialog", side_effect=dialogs),
+                  patch.object(a, "_wait", side_effect=wait),
+                  patch("daily_arena.enter_battle_prep", return_value=(True, "prepared")),
+                  patch("daily_arena.open_auto_battle", return_value=(True, "dialog")),
+                  patch("daily_arena.wait_and_close_repeat_result", return_value=(failure != "result", "result")),
+                  patch("daily_arena.leave_arena_victory", return_value=(True, "left")),
+                  patch("daily_arena.confirm_optional_rank_change", return_value=(True, "lobby")),
+                  patch.object(a, "return_arena_home") as home, patch.object(a, "_click") as click):
+                ok, reason = a.run_settlement_arena(dry_run=False, log_root=Path(temporary))
+                self.assertEqual(ok, failure is None, reason)
+                starts = 2 if not failure else int(failure in {"result", "stalled"})
+                self.assertEqual([c.args[2] for c in click.call_args_list], [(1480, 778)] + [(1228, 976)] * starts)
+                self.assertEqual(home.called, failure is None)
+                if ok:
+                    self.assertIn("used=52, remaining=0", reason)
 
 
 if __name__ == "__main__":unittest.main()

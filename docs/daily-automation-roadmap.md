@@ -43,7 +43,7 @@
 → 新每日结算免费狩猎场MAX → 免费米饭/金币/史莱姆0次复核 → 圣石洞穴MAX
 → 零费用一键领取（免费抽卡、经营、已得玩法/任务；共享回执）；无意图前费用未知/前置不足安全回家，保留独立免费抽卡
 → 单章卢戈镇一次吸收／冷却跳过（阶段 5 子功能）
-→ 新挑战页镜中之战（免费酒ON、后台OFF、倍率1/次数1/费用1，独立意图）
+→ 新挑战页镜中之战（仅免费酒ON、后台OFF、倍率1，每轮按当前免费余额执行至零）
 → 赛季普通5已三星时免费AP快速战斗；明确未解锁/耗尽安全返回；魔兽仍只读
 → 周常小屋四次免费点赞 → 街机页面访问 → 末日之书一次战斗（阶段 8 子功能，分别按游戏周去重）
 → 经营回执检查或未覆盖单项领取（独立意图与同日去重）
@@ -60,7 +60,7 @@
 - 每日刷新点为本地时间 08:00；互斥锁防止并发运行。
 - 主流程不以主页红点代替狩猎资格；新版结算读取实际免费资源、目标与数量，历史90米饭地图契约不再约束新180容量。
 - 独立阶段失败保留现场日志和截图，确认恢复主页后继续后项；登录/维护或主页恢复失败停止。
-- `state/daily_automation.json` 使用逐阶段状态；已完成消耗阶段同日不重放，`running/failed` 正常重试，任务/活动/通行证/邮件每轮重查；`--force-phase` 仍只执行指定现有阶段。
+- `state/daily_automation.json` 使用逐阶段状态。竞技场和任务/活动/通行证/邮件每轮重查，其他已完成消耗阶段同日不重放，`running/failed` 正常重试。`--force-phase` 仍只执行指定现有阶段。
 - `tools/daily_plan.py` 已接入只读计划和主编排，固定 17 阶段与 `fast/detailed` 预设；默认计划任务只执行已有 PC 能力，显式完整预设有缺失阶段时在启动游戏前失败。
 - `quick_hunt`、`chapter_collection`、`season_activity`、`weekly` 与 `daily_claims` 仍为 `partial`，表示历史业务覆盖程度，不能因本次迁移改称全功能实现。新版免费狩猎/洞穴、普通5已有资格免费AP、经营零价领取已接入；单章保留吸收/冷却与探查只读；周常仍分别按周去重，任何未决不重放。其它历史缺口不扩展。
 - 当前成功后只退出 Python 流程，不关闭 PC 游戏进程。
@@ -73,7 +73,7 @@
 | 免费抽卡 | `run_free_gacha` | 人物与装备免费次数；无红点跳过；避免付费抽 |
 | 单章卢戈镇吸收 | `chapter_collection.run_chapter_absorb` | 第 1 章普通安全卢戈镇，一次吸收／地图冷却跳过、输入前独立记账、次数/余额/冷却与返回主页验证；不换图或改配置 |
 | 快速狩猎 | `settlement_hunt.run_settlement_hunts` | 每日结算免费狩猎场/洞穴MAX、输入前意图、实际奖励与免费资源精确扣减；金币/史莱姆0次，pending只读核账，回家 |
-| 竞技场 | `settlement_arena.run_settlement_arena`（旧`run_daily_arena`委托） | 新挑战页、免费酒开关与自动跳过分离、后台OFF、单场、奖励/扣酒/主页验证；旧auto-start消费入口禁用 |
+| 竞技场 | `settlement_arena.run_settlement_arena`（旧`run_daily_arena`委托） | 仅免费开关与自动跳过分离，后台OFF，余量归零并回主页。旧记录不参与判断，旧auto-start消费入口禁用 |
 | 赛季普通5免费快速战斗 | `season_quick.run_season_quick` | 共同菜单、滑动后完整来源页及1/5字形、三星既有资格、仅免费AP MAX≤5、实际奖励/币增量/AP耗尽和主页余额；锁定/耗尽安全返回，魔兽只读 |
 | 周常小屋 | `weekly_cabin.run_weekly_cabin`、`run_weekly_cabin_second_like`、`run_weekly_cabin_third_like`、`run_weekly_cabin_fourth_like` | 四次分别输入前记账，追加点赞须前置完成且排除此前身份；同身份计数 +1 与蓝色按钮两帧复核、返回主页；UTC+8 周一 08:00 去重 |
 | 周常街机 | `weekly_arcade.run_weekly_arcade` | 只访问街机列表，两帧与返回主页验证后记完成；独立周去重，未决不重放，不运行小游戏 |

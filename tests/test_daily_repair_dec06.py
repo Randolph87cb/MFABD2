@@ -137,32 +137,22 @@ class RetainedRepairTests(unittest.TestCase):
         self.assertIn("剩余数量为 0", reason)
         click.assert_not_called()
 
-    def test_same_game_day_pending_arena_is_readonly_before_window_lookup(self):
+    def test_same_game_day_pending_arena_does_not_block_zero_balance(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            state = root / "journal"
-            state.mkdir()
+            state = root / "state/settlement_arena"
+            state.mkdir(parents=True)
             path = state / "2026-12-05.json"
-            source = root / "old-source.png"
-            content = json.dumps(dict(version=1, game_day="2026-12-05", status="action_pending",
-                                      source=str(source),
-                                      reserved_at="2026-12-05T12:13:17+08:00"))
+            content = json.dumps(dict(version=1, game_day="2026-12-05", status="action_pending"))
             path.write_text(content, encoding="utf-8")
-            with patch.object(arena, "STATE_ROOT", state), \
-                    patch.object(arena, "game_day_key", return_value="2026-12-05"), \
-                    patch.object(arena, "find_game_window") as window, patch.object(arena, "_click") as click:
+            with (patch.object(arena, "STATE_ROOT", state, create=True),
+                  patch.object(arena, "game_day_key", return_value="2026-12-05"),
+                  patch.object(arena, "find_game_window", return_value=1),
+                  patch.object(arena, "_enter"), patch.object(arena, "_balance", return_value=(None, 0)),
+                  patch.object(arena, "return_arena_home"), patch.object(arena, "_click") as click):
                 ok, reason = arena.run_settlement_arena(dry_run=False, log_root=root / "logs")
-                Image.new("RGB", (10, 10)).save(source)
-                retry_ok, with_source = arena.run_settlement_arena(dry_run=False, log_root=root / "retry")
-            self.assertFalse(ok)
-            self.assertFalse(retry_ok)
-            self.assertIn("current_day=2026-12-05", reason)
-            self.assertEqual(reason, with_source + f"; missing_source_file={source}")
-            self.assertIn("day=2026-12-05", reason)
-            self.assertIn("missing_evidence=['result', 'post', 'home_screenshot']", reason)
-            self.assertIn(str(path), reason)
+            self.assertTrue(ok, reason)
             self.assertEqual(path.read_text(encoding="utf-8"), content)
-            window.assert_not_called()
             click.assert_not_called()
 
 

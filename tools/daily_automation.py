@@ -79,7 +79,7 @@ from pass_rewards import run_pass_rewards, _confirm_pass_reward_page, return_fro
 from task_rewards import run_task_rewards  # noqa: E402
 from mute_browndust import set_mute  # noqa: E402
 from daily_plan import (  # noqa: E402
-    REWARD_RECHECK_PHASE_IDS,
+    RECHECK_PHASE_IDS,
     DAILY_PRESETS,
     DAILY_STAGE_IDS,
     FAST_PRESET,
@@ -1459,7 +1459,7 @@ def daily_plan_report(preset: str | None = None) -> dict[str, Any]:
     return {
         "mode": "target-plan",
         "compatibility_stage_ids": list(CURRENT_PHASE_IDS),
-        "recheck_each_run": [phase for phase in CURRENT_PHASE_IDS if phase in REWARD_RECHECK_PHASE_IDS],
+        "recheck_each_run": [phase for phase in CURRENT_PHASE_IDS if phase in RECHECK_PHASE_IDS],
         "presets": [daily_plan_to_dict(name) for name in selected],
     }
 
@@ -1793,7 +1793,7 @@ def run_daily(
             phase_id
             for phase_id in CURRENT_PHASE_IDS
             if phase_id in store.phases_to_run(force_phase=force_phase)
-            or (force_phase is None and phase_id in REWARD_RECHECK_PHASE_IDS)
+            or (force_phase is None and phase_id in RECHECK_PHASE_IDS)
         )
     )
     if not phases_to_run:

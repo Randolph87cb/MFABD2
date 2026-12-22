@@ -696,9 +696,19 @@ def _ensure_free_only(
 
 def maximize_and_start_auto_battle(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     logger = RunLogger(log_root, annotate_clicks=True)
-    reason = "legacy arena auto-start disabled; use run_daily_arena for one journaled free battle"
+    reason = "legacy arena auto-start disabled; use run_daily_arena for free battles"
     logger.event(action="stop", result="blocked", reason=reason, input_sent=False)
     return False, reason
+
+
+def _battle_number(image: Image.Image, total: int) -> int:
+    from chapter_collection import _entries
+    crop = image.crop((90, 1105, 640, 1157)).resize((1100, 104))
+    for _, _, text, score in _entries(crop):
+        match = re.match(rf"正在进行{total}次中的第([1-9]\d?)次", text)
+        if score >= .95 and match and int(match[1]) <= total:
+            return int(match[1])
+    return 0
 
 
 def wait_and_close_repeat_result(
@@ -707,6 +717,7 @@ def wait_and_close_repeat_result(
     log_root: Path,
     timeout: float = 1800.0,
     require_repeat: bool = False,
+    battle_count: int = 1,
 ) -> tuple[bool, str]:
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="daily_arena_wait_and_close_result", dry_run=dry_run)
@@ -719,12 +730,21 @@ def wait_and_close_repeat_result(
     started = time.monotonic()
     limit = started + MAX_NON_DOWNLOAD_WAIT
     deadline = min(started + timeout, limit)
-    sample = 0
+    sample = last_battle = 0
     poll = AdaptivePoll()
     while time.monotonic() < deadline:
         sample += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
+        if battle_count > 1 and state not in ARENA_STABLE_EXIT_STATES | ARENA_POST_BATTLE_STATES:
+            current = _battle_number(image, battle_count)
+            if current > last_battle:
+                # Each confirmed new battle gets its own ordinary step deadline.
+                last_battle = current
+                now = time.monotonic()
+                limit = now + MAX_NON_DOWNLOAD_WAIT
+                deadline = min(now + timeout, limit)
+                logger.event(action="arena_progress", battle=current, total=battle_count)
         stamp = datetime.now().strftime("%H%M%S-%f")
         image_path = logger.save_image(image, f"wait-{sample:03d}-{stamp}-{state}.png")
         logger.event(
@@ -735,8 +755,8 @@ def wait_and_close_repeat_result(
             screenshot=str(image_path),
         )
         if state in ARENA_STABLE_EXIT_STATES:
-            if require_repeat:
-                reason = "actual arena repeat settlement missing; pending, no replay"
+            if require_repeat and state != "arena_lobby":
+                reason = f"cannot read remaining free wine from {state}"
                 logger.failure(reason)
                 return False, reason
             reason = f"manual arena exit reached {state}"
@@ -757,7 +777,7 @@ def wait_and_close_repeat_result(
             image,
             "arena_repeat_result_close",
             verify=lambda candidate, _image: candidate in (
-                ARENA_POST_BATTLE_STATES if require_repeat
+                ARENA_POST_BATTLE_STATES | {"arena_lobby"} if require_repeat
                 else ARENA_POST_BATTLE_STATES | ARENA_STABLE_EXIT_STATES
             ),
             description="close repeated arena battle result",
