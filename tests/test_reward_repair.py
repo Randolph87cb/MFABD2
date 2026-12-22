@@ -13,12 +13,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import activity_rewards as activity
 import daily_automation as daily
 import pass_rewards as passes
+import reward_flow as flow
 import win32_windowpos_click as mouse
 
 FIXTURES = Path(__file__).parent / "fixtures/recognition"
 
 
 class RewardRepairTests(unittest.TestCase):
+    def test_pass_back_requires_visible_arrow_even_when_title_shows_through(self):
+        with Image.open(FIXTURES / "pass-overview-2304x1296.png") as page:
+            for size in (page.size, (1280, 720), (1920, 1080)):
+                self.assertTrue(flow._reward_back_visible(page.resize(size)))
+        with Image.open(FIXTURES / "pass-claim-settlement-2304x1296.png") as overlay, \
+                patch.object(flow, "safe_capture_client", return_value=overlay), \
+                patch.object(flow, "click_ratio_logged") as click:
+            self.assertTrue(passes._confirm_pass_reward_page(overlay)[0])
+            ok, reason = passes.return_from_pass(123, logger=MagicMock())
+            self.assertFalse(ok)
+            self.assertIn("返回箭头", reason)
+            click.assert_not_called()
+
     def test_dark_exchange_recovery_only_cancels_then_requires_home(self):
         with Image.open(FIXTURES / "activity-exchange-confirmation.png") as dialog:
             self.assertEqual(daily.classify_state(dialog)[0], "loading")

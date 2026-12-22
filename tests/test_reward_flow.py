@@ -37,6 +37,12 @@ from win32_windowpos_click import (
 )
 
 
+def _reward_page() -> Image.Image:
+    frame = Image.new("RGB", (1152, 648))
+    frame.paste("white", (102, 25, 105, 36))
+    return frame
+
+
 class RewardFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         classifier = patch("reward_flow.classify_state", return_value=("real_home", {}))
@@ -232,7 +238,7 @@ class RewardFlowTests(unittest.TestCase):
     @patch("reward_flow.wait_for_recognition")
     @patch("reward_flow.click_ratio_logged")
     @patch("reward_flow.recognize_home_labels", return_value=(True, {}))
-    @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1280, 720)))
+    @patch("reward_flow.safe_capture_client", return_value=_reward_page())
     def test_return_home_after_back_requires_unobstructed_state(
         self, _capture: MagicMock, home: MagicMock,
         _click: MagicMock, wait: MagicMock,
@@ -375,7 +381,7 @@ class RewardFlowTests(unittest.TestCase):
     @patch("reward_flow.wait_for_recognition")
     @patch("reward_flow.click_ratio_logged")
     @patch("reward_flow.recognize_home_labels", return_value=(True, {"available": True}))
-    @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1000, 600)))
+    @patch("reward_flow.safe_capture_client", return_value=_reward_page())
     def test_return_home_prioritizes_source_when_home_text_is_also_visible(
         self,
         _capture: MagicMock,
@@ -403,7 +409,7 @@ class RewardFlowTests(unittest.TestCase):
     @patch("reward_flow.wait_for_recognition")
     @patch("reward_flow.click_ratio_logged")
     @patch("reward_flow.recognize_home_labels", return_value=(True, {"available": True}))
-    @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1000, 600)))
+    @patch("reward_flow.safe_capture_client", return_value=_reward_page())
     def test_return_home_rejects_home_text_visible_behind_the_source_overlay(
         self,
         _capture: MagicMock,
@@ -459,7 +465,7 @@ class RewardFlowTests(unittest.TestCase):
     @patch("reward_flow.wait_for_recognition")
     @patch("reward_flow.click_ratio_logged")
     @patch("reward_flow.recognize_home_labels", return_value=(False, {}))
-    @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1000, 600)))
+    @patch("reward_flow.safe_capture_client", return_value=_reward_page())
     def test_return_home_clicks_once_from_a_verified_source_page(
         self,
         _capture: MagicMock,
@@ -480,48 +486,92 @@ class RewardFlowTests(unittest.TestCase):
         self.assertIn("45秒内", reason)
         click.assert_called_once()
         self.assertEqual(wait.call_count, 2)
-        self.assertEqual(wait.call_args_list[0].kwargs["timeout"], 20.0)
+        self.assertEqual(wait.call_args_list[0].kwargs["timeout"], 12.0)
         self.assertGreater(wait.call_args_list[1].kwargs["timeout"], 0.0)
         self.assertLessEqual(wait.call_args_list[1].kwargs["timeout"], 45.0)
 
-    @patch("reward_flow.time.monotonic", side_effect=[0.0, 0.0, 20.0])
+    @patch("reward_flow.time.monotonic")
     @patch("reward_flow.wait_for_recognition")
     @patch("reward_flow.click_ratio_logged")
-    @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1000, 600)))
-    def test_return_home_retries_dropped_click_only_when_source_remains(
+    @patch("reward_flow.safe_capture_client")
+    def test_return_home_survives_two_dropped_clicks_with_fresh_checks(
         self,
-        _capture: MagicMock,
+        capture: MagicMock,
         click: MagicMock,
         wait: MagicMock,
-        _monotonic: MagicMock,
+        clock: MagicMock,
     ) -> None:
-        source_image = Image.new("RGB", (1000, 600))
-        home_image = Image.new("RGB", (1000, 600))
-        wait.side_effect = [
-            (False, source_image, {"source_found": True, "source": {"texts": ["每日任务"]}}),
-            (True, home_image, {"source_found": False}),
-        ]
+        frames = [_reward_page() for _ in range(3)]
+        capture.side_effect = frames
+        clock.return_value = 0
+
+        def poll(*_args, **kwargs):
+            clock.return_value += kwargs["timeout"]
+            home = wait.call_count == 3
+            return home, _reward_page(), {"source_found": not home}
+
+        wait.side_effect = poll
         logger = MagicMock()
+        source = MagicMock(return_value=(True, {"available": True}))
 
         ok, reason = return_to_home(
             123,
             logger=logger,
-            recognize_source=MagicMock(return_value=(True, {"available": True})),
+            recognize_source=source,
             source_name="任务页面",
         )
 
         self.assertTrue(ok, reason)
-        self.assertEqual(click.call_count, 2)
-        self.assertIs(click.call_args_list[1].args[1], source_image)
-        self.assertEqual(wait.call_count, 2)
-        self.assertEqual(wait.call_args_list[0].kwargs["timeout"], 20.0)
-        self.assertEqual(wait.call_args_list[1].kwargs["timeout"], 25.0)
+        self.assertEqual(click.call_count, 3)
+        self.assertEqual(source.call_count, 3)
+        for index, frame in enumerate(frames):
+            self.assertIs(source.call_args_list[index].args[0], frame)
+            self.assertIs(click.call_args_list[index].args[1], frame)
+            self.assertEqual(click.call_args_list[index].kwargs["key"], "reward_back")
+            x, y = click.call_args_list[index].args[2]
+            self.assertTrue(203 <= 2304 * x <= 216 and 49 <= 1296 * y <= 73)
+        self.assertEqual([c.kwargs["timeout"] for c in wait.call_args_list], [12, 12, 21])
         logger.event.assert_any_call(
             action="retry_click",
             key="reward_back",
             attempt=2,
             reason="OCR-confirmed 任务页面 remained after the click",
         )
+
+    def test_return_home_stops_retrying_on_changed_or_obscured_fresh_frame(self):
+        for same, visible in ((False, True), (True, False)):
+            fresh = _reward_page() if visible else Image.new("RGB", (1280, 720))
+            with self.subTest(same=same, visible=visible), \
+                    patch("reward_flow.safe_capture_client", side_effect=[_reward_page(), fresh]), \
+                    patch("reward_flow.click_ratio_logged") as click, \
+                    patch("reward_flow.wait_for_recognition", side_effect=[
+                        (False, _reward_page(), {"source_found": True}),
+                        (True, fresh, {"source_found": False})]) as wait:
+                ok, reason = return_to_home(
+                    123, logger=MagicMock(), source_name="通行证页面",
+                    recognize_source=MagicMock(side_effect=[(True, {}), (same, {})]))
+                self.assertTrue(ok, reason)
+                click.assert_called_once()
+                self.assertEqual(wait.call_count, 2)
+
+    def test_return_home_preserves_failure_at_attempt_or_time_limit(self):
+        for expired, expected in ((False, 3), (True, 1)):
+            with self.subTest(expired=expired), \
+                    patch("reward_flow.time.monotonic", return_value=0) as clock, \
+                    patch("reward_flow.safe_capture_client", return_value=_reward_page()), \
+                    patch("reward_flow.click_ratio_logged") as click, \
+                    patch("reward_flow.wait_for_recognition", return_value=(
+                        False, _reward_page(), {"source_found": True})):
+                def source(_frame):
+                    if expired and click.called:
+                        clock.return_value = 46
+                    return True, {}
+
+                ok, reason = return_to_home(
+                    123, logger=MagicMock(), source_name="通行证页面", recognize_source=source)
+                self.assertFalse(ok)
+                self.assertIn("通行证页面仍未关闭", reason)
+                self.assertEqual(click.call_count, expected)
 
 
 class SwipeClientTests(unittest.TestCase):

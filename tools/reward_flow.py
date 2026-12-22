@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from adaptive_wait import AdaptivePoll, MAX_NON_DOWNLOAD_WAIT
@@ -23,7 +24,9 @@ from win32_windowpos_click import click_client, click_client_foreground, swipe_c
 NormalizedRegion = tuple[float, float, float, float]
 Recognition = Callable[[Image.Image], tuple[bool, dict[str, Any]]]
 RETURN_HOME_TIMEOUT = 45.0
-RETURN_HOME_RETRY_TIMEOUT = 20.0
+RETURN_HOME_RETRY_TIMEOUT = 12.0
+MAX_RETURN_ATTEMPTS = 3
+REWARD_BACK_POINT = (209 / 2304, 61 / 1296)
 MAX_REWARD_DISMISS_ATTEMPTS = 2
 AD_OPTION_REGION: NormalizedRegion = (846 / 1280, 143 / 720, 142 / 1280, 36 / 720)
 AD_OPTION_LABELS = ("7天内不再显示", "7天內不再顯示", "7日期間不再觀看")
@@ -418,6 +421,16 @@ def dismiss_reward_overlays(
     return False, image, f"more than {max_overlays} reward overlays appeared"
 
 
+def _reward_back_visible(image: Image.Image) -> bool:
+    """Check the undimmed white chevron against its dark button beside the title."""
+    w, h = image.size
+    box = (round(w * 203 / 2304), round(h * 49 / 1296),
+           round(w * 216 / 2304), round(h * 73 / 1296))
+    arrow = np.asarray(image.crop(box).convert("RGB"))
+    return bool(arrow.size and np.mean(arrow.min(axis=2) > 210) >= .20
+                and np.any(arrow.max(axis=2) < 160))
+
+
 def return_to_home(
     hwnd: int,
     *,
@@ -461,53 +474,47 @@ def return_to_home(
             "requirements": "fixed home text is present and the source page is absent",
         }
 
+    if not _reward_back_visible(image):
+        logger.save_image(image, "reward-back-obscured.png")
+        return False, f"{source_name}返回箭头被遮挡或无法确认，未执行返回"
+
     deadline = time.monotonic() + RETURN_HOME_TIMEOUT
-    click_ratio_logged(
-        hwnd,
-        image,
-        (0.075, 0.045),
-        key="reward_back",
-        logger=logger,
-    )
-    first_wait = min(RETURN_HOME_RETRY_TIMEOUT, max(0.0, deadline - time.monotonic()))
-    reached_home, image, details = wait_for_recognition(
-        hwnd,
-        logger=logger,
-        label="reward-back-home",
-        recognize=home_after_source_closed,
-        timeout=first_wait,
-    )
-    if not reached_home:
-        source_still_open = details.get("source_found") is True
-        logger.event(
-            action="reward_back_retry_check",
-            source=source_name,
-            found=source_still_open,
-            details=details.get("source", {}),
+    reached_home = False
+    details = {"source_found": True}
+    for attempt in range(1, MAX_RETURN_ATTEMPTS + 1):
+        if attempt > 1:
+            # The last poll can be several seconds old after full-frame OCR.
+            image = safe_capture_client(hwnd, logger=logger)
+            is_source, source_details = recognize_source(image)
+            visible = _reward_back_visible(image)
+            screenshot = logger.save_image(image, f"reward-back-retry-{attempt}.png")
+            logger.event(action="reward_back_retry_check", source=source_name, attempt=attempt,
+                         found=is_source, back_visible=visible, details=source_details,
+                         screenshot=str(screenshot))
+            if not is_source or not visible or time.monotonic() >= deadline:
+                break
+            logger.event(action="retry_click", key="reward_back", attempt=attempt,
+                         reason=f"OCR-confirmed {source_name} remained after the click")
+        click_ratio_logged(hwnd, image, REWARD_BACK_POINT, key="reward_back", logger=logger)
+        if attempt == MAX_RETURN_ATTEMPTS:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        reached_home, image, details = wait_for_recognition(
+            hwnd, logger=logger, label="reward-back-home" if attempt == 1 else f"reward-back-home-{attempt}",
+            recognize=home_after_source_closed,
+            timeout=min(RETURN_HOME_RETRY_TIMEOUT, remaining),
         )
-        if source_still_open:
-            logger.event(
-                action="retry_click",
-                key="reward_back",
-                attempt=2,
-                reason=f"OCR-confirmed {source_name} remained after the click",
-            )
-            click_ratio_logged(
-                hwnd,
-                image,
-                (0.075, 0.045),
-                key="reward_back",
-                logger=logger,
-            )
-        remaining = max(0.0, deadline - time.monotonic())
-        if remaining:
-            reached_home, image, details = wait_for_recognition(
-                hwnd,
-                logger=logger,
-                label="reward-back-home-final",
-                recognize=home_after_source_closed,
-                timeout=remaining,
-            )
+        if reached_home or details.get("source_found") is not True or time.monotonic() >= deadline:
+            break
+
+    # A transition or unknown frame ends input permission, not observation.
+    if not reached_home and (remaining := deadline - time.monotonic()) > 0:
+        reached_home, image, details = wait_for_recognition(
+            hwnd, logger=logger, label="reward-back-home-final",
+            recognize=home_after_source_closed, timeout=remaining,
+        )
     if reached_home:
         if notification_target is None:
             return True, f"已从{source_name}返回主页"
@@ -520,7 +527,5 @@ def return_to_home(
         if not cleared:
             return False, clear_reason
         return True, f"已从{source_name}返回主页；{clear_reason}"
-    return False, (
-        f"从{source_name}点击返回后，"
-        f"{RETURN_HOME_TIMEOUT:.0f}秒内未识别到主页文字"
-    )
+    reason = f"{source_name}仍未关闭" if details.get("source_found") else "未确认可操作主页"
+    return False, f"从{source_name}点击返回后，{RETURN_HOME_TIMEOUT:.0f}秒内{reason}"
