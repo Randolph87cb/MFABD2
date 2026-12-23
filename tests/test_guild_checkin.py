@@ -191,7 +191,7 @@ class GuildFlowTests(unittest.TestCase):
 
     def test_real_daily_entry_order_recovery_and_partial_plan(self):
         operations = ("ensure_home", "run_business_management", "run_restaurant_decor_recheck",
-                      "run_plaza_prayer")
+                      "run_plaza_prayer", "run_daily_intimacy")
         for fail in (None, *operations):
             calls = []
             roots = []
@@ -213,7 +213,7 @@ class GuildFlowTests(unittest.TestCase):
                 else:
                     reason = daily._execute_daily_phase("daily_claims", master=daily.MasterLogger(root), run_root=root)
                     self.assertFalse(reason.startswith("skipped:"))  # Other claims still completed.
-                    self.assertEqual(roots[-1], "04-plaza-prayer")
+                    self.assertEqual(roots[-1], "05-intimacy")
             expected = list(operations)
             if fail == "ensure_home":
                 expected = ["ensure_home"]

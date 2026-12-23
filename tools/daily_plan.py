@@ -182,14 +182,15 @@ _STAGES = (
         name="日常任务领取",
         availability=PARTIAL,
         unavailable_reason=(
-            "现有流程优先零费用批次覆盖营业额、常客、渔笼及玩法已得奖励，组件共享回执去重；单项保留独立意图，并覆盖装饰币余额及每日额度只读复核、广场每日祈求，"
-            "尚未覆盖装饰币拾取及餐馆升级等日常；公会相关内容按用户要求排除，不作为缺口。"
+            "现有流程优先零费用批次覆盖营业额、常客、渔笼及玩法已得奖励，组件共享回执去重；单项保留独立意图，并覆盖装饰币余额及每日额度只读复核、广场每日祈求和露比雅（沙漠之刺）一次免费谈心，"
+            "尚未覆盖其余服装谈心、装饰币拾取及餐馆升级等日常；公会相关内容按用户要求排除，不作为缺口。"
         ),
         safety_gate="只有所有日常领取子项均可验证完成或安全跳过后，才能标记为已实现。",
         current_runners=(
             "daily_settlement.run_settlement_business",
             "restaurant_decor.run_restaurant_decor_recheck",
             "plaza_prayer.run_plaza_prayer",
+            "daily_intimacy.run_daily_intimacy",
         ),
     ),
     _StageDefinition(

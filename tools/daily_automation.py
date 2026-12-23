@@ -63,6 +63,7 @@ from settlement_hunt import run_settlement_hunts  # noqa: E402
 from settlement_batch import run_settlement_batch  # noqa: E402
 from plaza_prayer import run_plaza_prayer  # noqa: E402
 from restaurant_decor import run_restaurant_decor_recheck  # noqa: E402
+from daily_intimacy import run_daily_intimacy  # noqa: E402
 from adventure_route import run_adventure_route_recheck  # noqa: E402
 from chapter_collection import run_chapter_absorb  # noqa: E402
 from chapter_probe import run_chapter_probe_recheck  # noqa: E402
@@ -158,6 +159,7 @@ MASTER_STAGE_NAMES = {
     "weekly_arcade": "周常访问街机页面",
     "weekly_lastnight": "周常末日之书一次战斗",
     "restaurant_decor_recheck": "餐馆装饰币余额与每日额度只读复核",
+    "daily_intimacy": "一次免费亲密度谈心",
     "business_management_home": "经营管理前返回主页",
     "business_management": "经营管理收益",
     "plaza_prayer": "广场每日祈求",
@@ -1671,6 +1673,7 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
             ("business_management", run_business_management, "02-claim-rewards"),
             ("restaurant_decor_recheck", run_restaurant_decor_recheck, "03-decor-recheck"),
             ("plaza_prayer", run_plaza_prayer, "04-plaza-prayer"),
+            ("daily_intimacy", run_daily_intimacy, "05-intimacy"),
         ):
             if needs_recovery:
                 try:
@@ -1691,8 +1694,11 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
                 failures.append(exc)
                 needs_recovery = True
         if failures:
-            raise DailyRunError("；".join(map(str, failures)), repairable=any(error.repairable for error in failures))
-        return "；".join(reasons)
+            raise DailyRunError("；".join(map(str, failures)), repairable=all(error.repairable for error in failures))
+        result = "；".join(reasons)
+        if any(not reason.startswith("skipped:") for reason in reasons):
+            return result.removeprefix("skipped:")
+        return result
     reward_operations = {
         "task_rewards": ("task_rewards", run_task_rewards),
         "activity_rewards": ("activity_rewards", run_activity_rewards),
