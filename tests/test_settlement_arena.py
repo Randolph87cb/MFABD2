@@ -16,34 +16,55 @@ FIXTURES = Path(__file__).parent / "fixtures/recognition"
 class ArenaTests(unittest.TestCase):
     def test_arrival_requires_season_title_and_complete_footer_before_dismissal(self):
         with Image.open(FIXTURES / "arena-season-reward-overlay-2567x1446.png") as overlay:
-            self.assertTrue(a._arena_arrival(overlay, allow_reward=True)[0])
+            self.assertTrue(a._arena_arrival(overlay)[0])
         for header, footer in (("REWARD", "点击画面即可返回"), ("赛季奖", "点击画面即可返回"),
                                ("赛季奖励", "点击画面即可"), ("赛季奖励", "")):
             evidence = {"reward_overlay_text": {"texts": {"header": [header], "footer": [footer]}}}
             with self.subTest(header=header, footer=footer), patch.object(
                     a, "classify_state", return_value=("reward_overlay", evidence)):
-                self.assertFalse(a._arena_arrival(None, allow_reward=True)[0])
+                self.assertFalse(a._arena_arrival(None)[0])
 
-    def test_challenge_dismisses_once_and_only_hands_off_a_verified_lobby(self):
+    def test_rank_notice_needs_rank_context_and_a_complete_confirm_button(self):
+        with Image.open(FIXTURES / "arena-rank-change-2567x1446.png") as source:
+            rank = source.convert("RGB")
+        self.assertTrue(a._arena_arrival(rank)[0])
+        width, height = rank.size
+        rank.paste("black", (round(.46 * width), round(.915 * height),
+                             round(.54 * width), round(.952 * height)))
+        # Even if the shared classifier still reports rank, the foreground
+        # button must be readable on this frame.
+        with patch.object(a, "classify_state", return_value=("arena_rank_change", {})):
+            self.assertFalse(a._arena_arrival(rank)[0])
+
+    def test_challenge_dismisses_each_notice_once_and_requires_a_verified_lobby(self):
         texts = {"header": ["赛季奖励"], "footer": ["点击画面即可返回。"]}
         states = {"home": ("real_home", {}), "loading": ("loading", {}),
                   "overlay": ("reward_overlay", {"reward_overlay_text": {"texts": texts}}),
+                  "rank": ("arena_rank_change", {}),
                   "lobby": ("arena_lobby", {}), "unknown": ("unknown", {})}
+        rank_frame = Image.new("RGB", (2304, 1296))
 
         def wait(hwnd, logger, label, recognize):
             if label == "arena-challenge-hub":
                 return "hub", {}
-            for frame in frames:
+            for name in frames:
+                frame = rank_frame if name == "rank" else name
                 found, details = recognize(frame)
                 if found:
                     return frame, details
             raise RuntimeError("unverified")
 
-        for sequence in (["lobby"], ["loading", "overlay", "overlay", "unknown", "lobby"],
-                         ["overlay", "unknown"], ["overlay", "overlay"]):
+        rank, reward = "arena_rank_confirm", "reward_overlay_dismiss"
+        for sequence, expected in ((["lobby"], []),
+                                   (["loading", "rank", "rank", "unknown", "lobby"], [rank]),
+                                   (["rank", "overlay", "lobby"], [rank, reward]),
+                                   (["overlay", "rank", "lobby"], [reward, rank]),
+                                   (["rank", "rank"], [rank]), (["overlay", "unknown"], [reward]),
+                                   (["unknown"], [])):
             frames = iter(sequence)
             with self.subTest(sequence=sequence), patch.object(a, "safe_capture_client", return_value="home"), \
-                    patch.object(a, "classify_state", side_effect=states.__getitem__), \
+                    patch.object(a, "classify_state", side_effect=lambda frame: states["rank" if frame is rank_frame else frame]), \
+                    patch.object(a, "_crop_text", return_value=True), \
                     patch.object(a, "_open", return_value=("settlement", {})), \
                     patch.object(a, "_wait", side_effect=wait), patch.object(a, "_click") as click, \
                     patch.object(a, "_click_ratio") as dismiss:
@@ -54,10 +75,7 @@ class ArenaTests(unittest.TestCase):
                         a._enter(1, None, False)
                 self.assertEqual([call.args[3] for call in click.call_args_list],
                                  ["arena_challenge_tab", "arena_challenge_entry"])
-                if "overlay" in sequence:
-                    dismiss.assert_called_once_with(1, "overlay", "reward_overlay_dismiss", dry_run=False, logger=None)
-                else:
-                    dismiss.assert_not_called()
+                self.assertEqual([call.args[2] for call in dismiss.call_args_list], expected)
 
     def test_native_new_free_toggle_is_separate_from_auto_skip(self):
         readings = []

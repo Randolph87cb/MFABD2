@@ -10,11 +10,15 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import daily_automation as daily
+import daily_intimacy as intimacy
 from daily_plan import REWARD_RECHECK_PHASE_IDS
 from daily_supervisor import completion_report, latest_summary
 
 
 class DailyRecoveryTests(unittest.TestCase):
+    INTIMACY_BLOCK = (f'{daily.MASTER_STAGE_NAMES["daily_intimacy"]}执行失败：'
+                      '[receipt_blocked] original result missing；已保留现场')
+
     def run_offline(self, root, execute, recovery=(True, "home"), *, window=123, **kwargs):
         with ExitStack() as stack:
             for name, value in (("wait_for_network", True), ("find_game_window", window),
@@ -93,6 +97,60 @@ class DailyRecoveryTests(unittest.TestCase):
                 return "completed"
             self.run_offline(root, execute)
             self.assertEqual(completion_report(root)["receipt_blocked"], ["season_activity"])
+
+    def test_resume_keeps_original_intimacy_failure_and_rechecks_rewards(self):
+        reason = self.INTIMACY_BLOCK
+
+        def first_pass(phase, **kwargs):
+            if phase == "daily_claims":
+                raise daily.DailyRunError(reason, repairable=False)
+            return "completed"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(self.run_offline(root, first_pass, recovery=(False, "dialogue"))[0], 2)
+            path = root / "state/daily_automation.json"
+            old = json.loads(path.read_text(encoding="utf-8"))
+            receipt = path.parent / f'{old["game_day"]}.json'
+            rechecks = [phase for phase in daily.CURRENT_PHASE_IDS if phase in daily.RECHECK_PHASE_IDS]
+            for original in (None, '{"status": "action_pending"}'):
+                if original is not None:
+                    receipt.write_text(original, encoding="utf-8")
+                with self.subTest(receipt=original), patch.object(intimacy, "STATE_ROOT", path.parent):
+                    def execute(phase, **kwargs):
+                        daily.ensure_home.assert_called_once()
+                        return "completed"
+
+                    with patch.object(daily, "enter_game_logged", return_value=(True, "verified login")) as launch:
+                        result, calls = self.run_offline(root, execute, window=0)
+                    launch.assert_called_once()
+                    state = json.loads(path.read_text(encoding="utf-8"))
+                    summary = json.loads(latest_summary(root).read_text(encoding="utf-8"))
+                    self.assertEqual((result, calls), (2, rechecks))
+                    self.assertEqual(state["phases"]["daily_claims"], old["phases"]["daily_claims"])
+                    self.assertEqual(summary["failures"], {"daily_claims": reason})
+                    self.assertTrue(summary["reached_end"])
+                    self.assertEqual(completion_report(root)["receipt_blocked"], ["daily_claims"])
+                    if original is not None:
+                        self.assertEqual(receipt.read_text(encoding="utf-8"), original)
+
+    def test_resume_allows_other_claim_failures_and_verified_receipts(self):
+        for reason, verified in ((f"restaurant unreadable；{self.INTIMACY_BLOCK}", False),
+                                 (self.INTIMACY_BLOCK, True)):
+            with self.subTest(verified=verified), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def first_pass(phase, **kwargs):
+                    if phase == "daily_claims":
+                        raise daily.DailyRunError(reason, repairable=False)
+                    return "completed"
+
+                self.assertEqual(self.run_offline(root, first_pass)[0], 2)
+                with patch.object(daily, "has_completed_intimacy_receipt", return_value=verified) as receipt:
+                    result, calls = self.run_offline(root, lambda *args, **kwargs: "completed")
+                self.assertEqual(result, 0)
+                self.assertIn("daily_claims", calls)
+                self.assertEqual(receipt.call_count, int(verified))
 
     def test_failed_draw_resume_requires_home_before_batch_and_retains_failure_if_blocked(self):
         def execute(phase, **kwargs):

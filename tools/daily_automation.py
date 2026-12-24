@@ -63,7 +63,7 @@ from settlement_hunt import run_settlement_hunts  # noqa: E402
 from settlement_batch import run_settlement_batch  # noqa: E402
 from plaza_prayer import run_plaza_prayer  # noqa: E402
 from restaurant_decor import run_restaurant_decor_recheck  # noqa: E402
-from daily_intimacy import run_daily_intimacy  # noqa: E402
+from daily_intimacy import has_completed_intimacy_receipt, run_daily_intimacy  # noqa: E402
 from adventure_route import run_adventure_route_recheck  # noqa: E402
 from chapter_collection import run_chapter_absorb  # noqa: E402
 from chapter_probe import run_chapter_probe_recheck  # noqa: E402
@@ -1792,14 +1792,32 @@ def run_daily(
         master.summary(result="blocked", reason=message)
         return 2
 
+    failures: dict[str, str] = {}
+    claims = state["phases"]["daily_claims"]
+    claims_error = str(claims.get("error") or "")
+    intimacy_blocker = f'{MASTER_STAGE_NAMES["daily_intimacy"]}执行失败：{ReceiptBlocked.prefix}'
+    if (not force and force_phase is None and claims["status"] == "failed"
+            and claims.get("repairable") is False and claims_error.startswith(intimacy_blocker)):
+        try:
+            receipt_completed = has_completed_intimacy_receipt(run_date)
+        except ReceiptBlocked:
+            receipt_completed = False
+        if not receipt_completed:
+            # Intimacy runs last. A leading intimacy error leaves no earlier
+            # claim failure to retry. Keep it even if its receipt file is missing.
+            failures["daily_claims"] = claims_error
+            master.event("daily_claims", "deferred", "保留原失败，等待原始谈心凭据核账",
+                         technical_reason=claims_error)
+
+    resumable_phases = store.phases_to_run(force_phase=force_phase)
     phases_to_run = (
         CURRENT_PHASE_IDS
         if force
         else tuple(
             phase_id
             for phase_id in CURRENT_PHASE_IDS
-            if phase_id in store.phases_to_run(force_phase=force_phase)
-            or (force_phase is None and phase_id in RECHECK_PHASE_IDS)
+            if phase_id not in failures
+            and (phase_id in resumable_phases or (force_phase is None and phase_id in RECHECK_PHASE_IDS))
         )
     )
     if not phases_to_run:
@@ -1816,7 +1834,6 @@ def run_daily(
 
     desktop_guard: DesktopActivityGuard | None = None
     active_phase: str | None = None
-    failures: dict[str, str] = {}
     completed_phases: list[str] = []
     try:
         if not wait_for_network(master, timeout=network_timeout):
@@ -1832,9 +1849,8 @@ def run_daily(
                 log_root=run_root / "00-resume-game",
             )
 
-        # A failed draw can leave its dialog open across supervisor runs.
-        # The settlement batch reads home balances before the gacha route.
-        needs_recovery = (
+        # A pending conversation or draw can leave its screen open on resume.
+        needs_recovery = (bool(failures) and phases_to_run[0] != "start") or (
             force_phase is None and phases_to_run[0] == "free_gacha"
             and store.state["phases"]["free_gacha"]["status"] == "failed"
         )

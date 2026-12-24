@@ -142,9 +142,19 @@ def leave_arena_setup(hwnd, image, state, logger):
     return image
 
 
-def _arena_arrival(frame, *, allow_reward):
+def _arena_arrival(frame, *, dismissed=()):
     state, evidence = classify_state(frame)
     details = {"state": state}
+    if state in dismissed:
+        return False, details
+    if state == "arena_rank_change":
+        # The rank text establishes page identity. Isolate the current button
+        # so partial or merged text cannot authorize an acknowledgement.
+        width, height = frame.size
+        box = (round(.46 * width), round(.915 * height),
+               round(.54 * width), round(.952 * height))
+        details["confirm_verified"] = bool(_crop_text(frame, box, "确认"))
+        return details["confirm_verified"], details
     if state != "reward_overlay":
         return state == "arena_lobby", details
 
@@ -155,7 +165,7 @@ def _arena_arrival(frame, *, allow_reward):
     title = any("赛季奖励" in "".join(text.split()) for text in texts.get("header", ()))
     footer = any(hint in "".join(text.split()) for text in texts.get("footer", ())
                  for hint in ("点击画面即可返回", "奖励已发放至背包"))
-    return allow_reward and title and footer, details
+    return title and footer, details
 
 
 def _enter(hwnd, logger, dry_run):
@@ -174,14 +184,19 @@ def _enter(hwnd, logger, dry_run):
     if dry_run:
         return image
     _click(hwnd, image, (209, 301), "arena_challenge_tab", logger)
-    image, details = _wait(hwnd, logger, "arena-challenge-hub", recognize_challenge_row)
+    image, _ = _wait(hwnd, logger, "arena-challenge-hub", recognize_challenge_row)
     _click(hwnd, image, (2050, 186), "arena_challenge_entry", logger)
-    image, details = _wait(hwnd, logger, "arena-lobby", lambda frame: _arena_arrival(frame, allow_reward=True))
-    if details["state"] == "reward_overlay":
-        _click_ratio(hwnd, image, "reward_overlay_dismiss", dry_run=False, logger=logger)
-        image, _ = _wait(hwnd, logger, "arena-lobby-after-reward",
-                         lambda frame: _arena_arrival(frame, allow_reward=False))
-    return image
+    dismissed = set()
+    label = "arena-lobby"
+    buttons = {"arena_rank_change": "arena_rank_confirm", "reward_overlay": "reward_overlay_dismiss"}
+    while True:
+        image, details = _wait(hwnd, logger, label, lambda frame: _arena_arrival(frame, dismissed=dismissed))
+        state = details["state"]
+        if state == "arena_lobby":
+            return image
+        _click_ratio(hwnd, image, buttons[state], dry_run=False, logger=logger)
+        dismissed.add(state)
+        label = f"arena-lobby-after-{state}"
 
 
 def recognize_challenge_row(image):

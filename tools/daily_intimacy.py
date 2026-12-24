@@ -161,6 +161,21 @@ def _finish_conversation(wait, click):
             click(image, (1970, 73), "intimacy_skip_outro")
 
 
+def has_completed_intimacy_receipt(day: str) -> bool:
+    path = STATE_ROOT / f"{day}.json"
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise ReceiptBlocked("今日谈心回执无法读取") from exc
+    if (isinstance(receipt, dict) and receipt.get("version") == 1 and receipt.get("game_day") == day
+            and receipt.get("target") == TARGET and receipt.get("status") == "completed"
+            and receipt.get("returned_home") is True):
+        return True
+    raise ReceiptBlocked("今日谈心有未决或无法核实的意图")
+
+
 def run_daily_intimacy(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="daily_intimacy", dry_run=dry_run)
@@ -168,16 +183,8 @@ def run_daily_intimacy(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     try:
         day = game_day_key()
         path = STATE_ROOT / f"{day}.json"
-        if path.exists():
-            try:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ReceiptBlocked("今日谈心回执无法读取") from exc
-            if (isinstance(receipt, dict) and receipt.get("version") == 1 and receipt.get("game_day") == day
-                    and receipt.get("target") == TARGET and receipt.get("status") == "completed"
-                    and receipt.get("returned_home") is True):
-                return True, "skipped:今日的一次免费谈心已有完成回执"
-            raise ReceiptBlocked("今日谈心有未决或无法核实的意图")
+        if has_completed_intimacy_receipt(day):
+            return True, "skipped:今日的一次免费谈心已有完成回执"
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("游戏窗口未找到")
