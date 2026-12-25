@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageDraw
 
@@ -53,7 +53,7 @@ class DailyIntimacyTests(unittest.TestCase):
         self.assertIsNone(intimacy._card_point([*entries, (1114, 325, "未拥有", .99)]))
 
     def _run_script(self, root, *, changed_confirm=False, changed_after=False, exhausted=False,
-                    changed_home=False, dry_run=False, collision=False):
+                    changed_home=False, dry_run=False, collision=False, stale_detail=False):
         frame = Image.new("RGB", (4, 4))
         initial = {"balances": BALANCES, "texts": [(432, 360, "亲密度", .99)]}
         returned = {"balances": (196715, *BALANCES[1:]) if changed_home else BALANCES}
@@ -63,7 +63,12 @@ class DailyIntimacyTests(unittest.TestCase):
             *([] if exhausted else [
                 ("detail", BEFORE), ("detail", BEFORE),
                 ("confirm", {"daily": 3}), ("confirm", {"daily": 2 if changed_confirm else 3}),
-                ("dialogue", {}), ("choice", {}), ("dialogue", {}),
+                *([("detail", BEFORE)] if stale_detail else []),
+                ("dialogue", {}),
+                *([("detail", BEFORE)] if stale_detail else []),
+                ("choice", {}),
+                *([("detail", BEFORE)] if stale_detail else []),
+                ("dialogue", {}),
                 ("detail", AFTER), ("detail", {**AFTER, "daily": 1} if changed_after else AFTER),
                 ("catalogue", {"daily": 2, "point": (1114, 346)}),
             ]),
@@ -76,6 +81,11 @@ class DailyIntimacyTests(unittest.TestCase):
                 if collision:
                     self.fail("reservation conflict reached the return step")
                 return True, frame, returned
+            if stale_detail and label in {"intimacy-started", "intimacy-response", "intimacy-after-choice"}:
+                found, stale = recognize(frame)
+                self.assertFalse(found)
+                self.assertEqual(stale["state"], "detail")
+                self.assertFalse(stale["result_verified"])
             found, result = recognize(frame)
             if collision and label == "intimacy-confirm-2":
                 path.write_text("{}", encoding="utf-8")
@@ -101,7 +111,7 @@ class DailyIntimacyTests(unittest.TestCase):
     def test_one_conversation_verified_and_same_day_resume_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (ok, reason), clicks, path, _ = self._run_script(root)
+            (ok, reason), clicks, path, _ = self._run_script(root, stale_detail=True)
             self.assertTrue(ok, reason)
             self.assertEqual(clicks, [
                 "intimacy_catalogue", "intimacy_costume", "intimacy_preview", "intimacy_confirm_once",
@@ -116,6 +126,63 @@ class DailyIntimacyTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertTrue(reason.startswith("skipped:"))
             self.assertEqual((clicks, find_calls), ([], 0))
+
+    def test_navigation_requires_the_title_controls_and_an_unobstructed_arrow(self):
+        frame = Image.new("RGB", intimacy.SIZE)
+        frame.paste("white", (203, 50, 211, 73))
+        frame.paste("white", (1110, 98, 1947, 113))
+        labels = {"亲密度", "谈心", "快速谈心"}
+        with (patch.object(intimacy, "_crop_text", side_effect=lambda _, box, text, **kwargs: text in labels),
+              patch.object(intimacy, "_entries", return_value=[]) as panel):
+            self.assertEqual(intimacy.recognize_intimacy_navigation(frame), "detail")
+            labels.remove("快速谈心")
+            self.assertEqual(intimacy.recognize_intimacy_navigation(frame), "blocked")
+            labels.add("快速谈心")
+            labels.remove("亲密度")
+            self.assertEqual(intimacy.recognize_intimacy_navigation(frame), "unknown")
+            labels.add("亲密度")
+            covered = frame.copy()
+            covered.paste("black", (193, 38, 222, 82))
+            self.assertEqual(intimacy.recognize_intimacy_navigation(covered), "blocked")
+            panel.return_value = [(200, 344, "取消", .99)]
+            self.assertEqual(intimacy.recognize_intimacy_navigation(frame), "blocked")
+            covered.paste("white", intimacy.CONFIRM_PANEL)
+            labels.remove("亲密度")
+            panel.return_value += [(358, 33, "谈心", .99), (490, 344, "确认", .99)]
+            self.assertEqual(intimacy.recognize_intimacy_navigation(covered), "blocked")
+
+    def test_intimacy_confirmation_blocks_generic_overlay_dismissal(self):
+        frame = Image.new("RGB", intimacy.SIZE)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("open_game.find_game_window", return_value=123),
+              patch.object(daily, "safe_capture_client", return_value=frame),
+              patch.object(daily, "classify_state", side_effect=[
+                  ("blocking_ad_overlay", {"classification_rule": "blocking_overlay_brightness"}),
+                  ("real_home", {}),
+              ]),
+              patch.object(daily, "recognize_settlement_page", return_value=("unknown", {})),
+              patch.object(daily, "recognize_intimacy_navigation", return_value="blocked"),
+              patch.object(daily, "_confirm_pass_reward_page", return_value=(False, {})),
+              patch.object(daily, "recognize_activity_navigation", return_value=(False, {})),
+              patch.object(daily, "return_from_intimacy") as back,
+              patch.object(daily, "click_with_fixed_retry") as dismiss,
+              patch.object(daily.time, "sleep")):
+            self.assertEqual(daily.ensure_home(timeout=5, log_root=Path(tmp)), (True, "returned to real_home"))
+            back.assert_not_called()
+            dismiss.assert_not_called()
+
+    def test_detail_recovery_must_verify_catalogue_before_returning_home(self):
+        frame = Image.new("RGB", intimacy.SIZE)
+        for catalogue in (False, True):
+            with (self.subTest(catalogue=catalogue),
+                  patch.object(intimacy, "click_ratio_logged") as click,
+                  patch.object(intimacy, "wait_for_recognition", return_value=(catalogue, frame, {})),
+                  patch.object(intimacy, "return_to_home", return_value=(True, "home")) as home):
+                ok, _ = intimacy.return_from_intimacy(123, frame, "detail", logger=MagicMock())
+            self.assertEqual(ok, catalogue)
+            self.assertEqual(home.call_count, int(catalogue))
+            click.assert_called_once()
+            self.assertEqual(click.call_args.kwargs["key"], "intimacy_recovery_detail_back")
 
     def test_unknown_confirm_or_reservation_collision_sends_no_confirmation(self):
         for options in (dict(changed_confirm=True), dict(collision=True)):

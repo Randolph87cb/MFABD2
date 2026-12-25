@@ -13,7 +13,15 @@ from chapter_collection import _crop_text, _entries, _one, _write_record, game_d
 from free_gacha import RunLogger
 from open_game import find_game_window
 from receipt_scope import ReceiptBlocked
-from reward_flow import click_ratio_logged, prepare_actionable_home, wait_for_recognition
+from reward_flow import (
+    REWARD_BACK_POINT,
+    _reward_back_visible,
+    click_ratio_logged,
+    prepare_actionable_home,
+    recognize_destination,
+    return_to_home,
+    wait_for_recognition,
+)
 from season_activity import recognize_season_home
 
 
@@ -149,14 +157,56 @@ def _verified_result(before, after):
             and (after["bond_level"], after["bond_xp"]) > (before["bond_level"], before["bond_xp"]))
 
 
-def _finish_conversation(wait, click):
-    image, step = wait("intimacy-started", "dialogue", "choice", "detail")
+def recognize_intimacy_navigation(image):
+    """Identify arrow navigation from the title and the controls on each page."""
+    if image.size != SIZE:
+        return "unknown"
+    title = _crop_text(image, (279, 30, 519, 91), "亲密度", min_score=.85)
+    panel_labels = set()
+    # The confirmation can dim the title out of the crop, or fade before
+    # the buttons disappear. Read the foreground independently in either case.
+    if title or _white_fraction(image, (800, 500, 1090, 730), 205) > .55:
+        panel_labels = {text for _, _, text, score in _entries(image.crop(CONFIRM_PANEL)) if score >= .85}
+        if {"谈心", "取消", "确认"} <= panel_labels:
+            return "blocked"
+    if not title:
+        return "unknown"
+    if not _reward_back_visible(image) or panel_labels & {"取消", "确认"}:
+        return "blocked"
+    if (_white_fraction(image, (2081, 125, 2124, 172), 205) > .5
+            and _crop_text(image, (1465, 30, 1579, 91), "亲密度增益")):
+        return "catalogue"
+    if (_white_fraction(image, (1110, 98, 1947, 113)) > .7
+            and _crop_text(image, (1722, 1167, 1847, 1214), "谈心")
+            and _crop_text(image, (1964, 1167, 2125, 1214), "快速谈心")):
+        return "detail"
+    return "blocked"
+
+
+def return_from_intimacy(hwnd, image, state, *, logger):
+    def catalogue(frame):
+        current = recognize_intimacy_navigation(frame)
+        return current == "catalogue", {"intimacy_navigation": current}
+
+    if state == "detail":
+        click_ratio_logged(hwnd, image, REWARD_BACK_POINT, key="intimacy_recovery_detail_back", logger=logger)
+        ok, _, _ = wait_for_recognition(
+            hwnd, logger=logger, label="intimacy-recovery-catalogue",
+            recognize=lambda frame: recognize_destination(frame, catalogue),
+        )
+        if not ok:
+            return False, "亲密度详情返回后未确认列表"
+    return return_to_home(hwnd, logger=logger, recognize_source=catalogue, source_name="亲密度列表")
+
+
+def _finish_conversation(wait, click, before):
+    image, step = wait("intimacy-started", "dialogue", "choice", "detail", result_from=before)
     if step["state"] == "dialogue":
         click(image, (1970, 73), "intimacy_skip_intro")
-        image, step = wait("intimacy-response", "choice", "detail")
+        image, step = wait("intimacy-response", "choice", "detail", result_from=before)
     if step["state"] == "choice":
         click(image, (1149, 582), "intimacy_first_response")
-        image, step = wait("intimacy-after-choice", "dialogue", "detail")
+        image, step = wait("intimacy-after-choice", "dialogue", "detail", result_from=before)
         if step["state"] == "dialogue":
             click(image, (1970, 73), "intimacy_skip_outro")
 
@@ -202,9 +252,13 @@ def run_daily_intimacy(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
         def click(frame, point, key):
             click_ratio_logged(hwnd, frame, (point[0] / SIZE[0], point[1] / SIZE[1]), key=key, logger=logger)
 
-        def wait(label, *states):
+        def wait(label, *states, result_from=None):
             def check(frame):
                 state, details = recognize_intimacy(frame)
+                # The detail page can reappear with the original counts for a
+                # frame between confirmation dismissal and the dialogue.
+                if state == "detail" and result_from is not None and not _verified_result(result_from, details):
+                    return False, {**details, "state": state, "result_verified": False}
                 return state in states, {**details, "state": state}
 
             ok, frame, details = wait_for_recognition(hwnd, logger=logger, label=label, recognize=check)
@@ -236,8 +290,8 @@ def run_daily_intimacy(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
                 if game_day_key() != day:
                     raise RuntimeError("保留谈心意图后游戏日已变更")
                 click(image, (1285, 790), "intimacy_confirm_once")
-                _finish_conversation(wait, click)
-                image, after = wait("intimacy-detail-post-1", "detail")
+                _finish_conversation(wait, click, before)
+                image, after = wait("intimacy-detail-post-1", "detail", result_from=before)
                 post1 = str(logger.save_image(image, "intimacy-result-1.png").resolve())
                 image, after_second = wait("intimacy-detail-post-2", "detail")
                 if after != after_second or not _verified_result(before, after):

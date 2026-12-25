@@ -61,19 +61,19 @@ def _entries(image, *, engine=None):
             for box, text, score in zip(boxes, texts, scores)]
 
 
-def _one(entries, pattern, box):
+def _one(entries, pattern, box, *, min_score=.95):
     left, top, right, bottom = box
     matches = [(text, score) for x, y, text, score in entries
                if left <= x <= right and top <= y <= bottom]
-    if len(matches) != 1 or not matches[0][1] >= .95:
+    if len(matches) != 1 or not matches[0][1] >= min_score:
         return None
     return re.fullmatch(pattern, matches[0][0])
 
 
-def _crop_text(image, box, pattern):
+def _crop_text(image, box, pattern, *, min_score=.95):
     crop = image.crop(box)
     entries = _entries(crop.resize((crop.width * 3, crop.height * 3)))
-    return _one(entries, pattern, (0, 0, crop.width * 3, crop.height * 3))
+    return _one(entries, pattern, (0, 0, crop.width * 3, crop.height * 3), min_score=min_score)
 
 
 def _difference(image, name, box, *, shift=False):

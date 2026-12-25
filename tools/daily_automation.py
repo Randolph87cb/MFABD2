@@ -63,7 +63,8 @@ from settlement_hunt import run_settlement_hunts  # noqa: E402
 from settlement_batch import run_settlement_batch  # noqa: E402
 from plaza_prayer import run_plaza_prayer  # noqa: E402
 from restaurant_decor import run_restaurant_decor_recheck  # noqa: E402
-from daily_intimacy import has_completed_intimacy_receipt, run_daily_intimacy  # noqa: E402
+from daily_intimacy import (has_completed_intimacy_receipt, recognize_intimacy_navigation,  # noqa: E402
+                             return_from_intimacy, run_daily_intimacy)
 from adventure_route import run_adventure_route_recheck  # noqa: E402
 from chapter_collection import run_chapter_absorb  # noqa: E402
 from chapter_probe import run_chapter_probe_recheck  # noqa: E402
@@ -1112,6 +1113,20 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 logger.event(action="settlement_recovery", details=settlement_details, screenshot=str(path))
                 return return_from_settlement(hwnd, image, logger=logger)
         if state in {"unknown", "blocking_ad_overlay", "home_overlay", "gacha_animation"}:
+            intimacy_state = recognize_intimacy_navigation(image)
+            if intimacy_state == "blocked":
+                path = logger.save_image(image, f"step-{step:03d}-intimacy-blocked.png")
+                logger.event(action="wait_intimacy_obstruction", screenshot=str(path))
+                remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+                time.sleep(poll.next_delay(remaining=remaining))
+                continue
+            if intimacy_state != "unknown":
+                path = logger.save_image(image, f"step-{step:03d}-intimacy-{intimacy_state}.png")
+                logger.event(action="intimacy_recovery", state=intimacy_state, screenshot=str(path))
+                ok, reason = return_from_intimacy(hwnd, image, intimacy_state, logger=logger)
+                if not ok:
+                    logger.failure(reason)
+                return ok, reason
             cabin_state, cabin_details = recognize_cabin_navigation(image)
             if cabin_details.get("network_loading"):
                 state = "loading"
