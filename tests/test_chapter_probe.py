@@ -81,12 +81,71 @@ class ProbeRecognitionTests(unittest.TestCase):
             self.assertFalse(probe.recognize_probe_map(self.map)[0])
 
 
+class ForestPreviewRecognitionTests(unittest.TestCase):
+    def test_two_native_frames_read_chest_progress(self):
+        for name in ("chapter-lugo-forest-preview-1", "chapter-lugo-forest-preview-2"):
+            found, details = probe.recognize_lugo_forest_preview(load(name))
+            self.assertTrue(found, details)
+            self.assertEqual(details, {"chests": 2, "limit": 3, "percent": 66})
+
+    def test_adjacent_pages_and_obscured_controls_are_rejected(self):
+        forest = load("chapter-lugo-forest-preview-2")
+        for image in (load("chapter-probe-map-1"), load("chapter-map-submenu"),
+                      ImageEnhance.Brightness(forest).enhance(.45), forest.resize((1152, 648))):
+            self.assertFalse(probe.recognize_lugo_forest_preview(image)[0])
+        for box in ((263, 616, 290, 653), (303, 1153, 348, 1192), (575, 475, 735, 602)):
+            covered = forest.copy()
+            covered.paste("black", box)
+            self.assertFalse(probe.recognize_lugo_forest_preview(covered)[0])
+
+    def test_conflicting_incomplete_or_unsafe_ocr_cannot_prove_preview(self):
+        forest = load("chapter-lugo-forest-preview-2")
+        entries = probe.chapter._entries(forest)
+        count = next(entry for entry in entries if entry[2] == "2/3")
+        for values in ([(*count[:2], "1/3", .99)], [(*count[:2], "2/3", .94)],
+                       [(*count[:2], "2/3", float("nan"))], [count, count], []):
+            with patch.object(probe.chapter, "_entries", return_value=[e for e in entries if e != count] + values):
+                self.assertFalse(probe.recognize_lugo_forest_preview(forest)[0])
+        with patch.object(probe.chapter, "_entries", return_value=entries + [(1130, 630, "自动移动", .99)]):
+            self.assertFalse(probe.recognize_lugo_forest_preview(forest)[0])
+
+    def test_live_poll_stops_at_dangerous_frame_even_if_next_frame_is_valid(self):
+        forest = load("chapter-lugo-forest-preview-2")
+        town = load("chapter-probe-map-after")
+        entries = probe.chapter._entries(forest)
+        clicks = []
+
+        def click(image, point, key):
+            clicks.append(key)
+
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch("reward_flow.safe_capture_client", side_effect=[forest, forest]) as capture, \
+             patch.object(probe.chapter, "_entries",
+                          side_effect=[entries + [(1130, 630, "自动移动", .99)], entries]):
+            root = Path(temporary)
+            logger = probe.RunLogger(root)
+
+            def two(recognize, label, fields):
+                ok, image, details = probe.wait_for_recognition(
+                    1, logger=logger, label=label, recognize=recognize, timeout=5)
+                self.assertTrue(ok, details)
+                return image, details
+
+            with self.assertRaisesRegex(RuntimeError, "unsafe or obstructing page"):
+                probe.run_lugo_forest_preview(town, {"collected": 0, "limit": 3},
+                                              click=click, two=two, logger=logger)
+            self.assertTrue((root / "lugo-forest-preview-blocked.png").is_file())
+        self.assertEqual(capture.call_count, 1)
+        self.assertEqual(clicks, ["lugo_forest_preview_next"])
+
+
 class ProbeFlowTests(unittest.TestCase):
     def run_flow(self, *, fail=None, change=None, nonempty=False, dry_run=False, no_window=False,
-                 collection_image=None, lost_map=None):
+                 collection_image=None, lost_map=None, forest_preview=False, preview_source=None):
         home = load("chapter-probe-home")
         calls = []
         captures = []
+        balances = (195000, 120000000, 1216363)
 
         def wait(hwnd, *, recognize, label, **kwargs):
             captures.append(label)
@@ -95,6 +154,7 @@ class ProbeFlowTests(unittest.TestCase):
             if collection_image is not None and label in {"probe-collection", "probe-story-card"}:
                 found, details = recognize(collection_image)
                 return found, collection_image, details
+            frame = home
             details = {"state": "field", "empty_slot": not nonempty}
             if label == "probe-collection":
                 details = {"state": "collection"}
@@ -102,13 +162,19 @@ class ProbeFlowTests(unittest.TestCase):
                 details = {"state": "chapter_card", "chapter_one_point": (320, 670)}
             elif label.startswith("probe-map"):
                 details = {"collected": 0, "limit": 3}
+                if forest_preview and label == "probe-map-after-2":
+                    frame = preview_source or load("chapter-probe-map-after")
+            elif label.startswith("lugo-forest-preview-"):
+                details = {"chests": 2, "limit": 3, "percent": 66}
+            elif label.startswith("lugo-forest-restored-town-"):
+                details = {"collected": 0, "limit": 3}
             elif label.startswith("probe-talent-"):
                 details = {"cost": 2, "balance": 1216363}
             elif label.startswith("probe-home"):
-                details = {"balance": 1216363}
+                details = {"balance": 1216363, "balances": balances}
             if change and label == change[0]:
                 details[change[1]] = change[2]
-            return label != fail, home, details
+            return label != fail, frame, details
 
         def click(hwnd, image, point, *, key, **kwargs):
             calls.append((key, point))
@@ -117,6 +183,7 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "find_game_window", return_value=None if no_window else 123))
             stack.enter_context(patch.object(probe, "prepare_actionable_home", return_value=(True, home, "home")))
             stack.enter_context(patch.object(probe, "recognize_probe_home", return_value=(True, {"balance": 1216363})))
+            stack.enter_context(patch.object(probe, "recognize_season_home", return_value=(True, {"balances": balances})))
             stack.enter_context(patch.object(probe, "wait_for_recognition", side_effect=wait))
             stack.enter_context(patch.object(probe, "click_ratio_logged", side_effect=click))
             stack.enter_context(patch.object(probe, "safe_capture_client", return_value=home))
@@ -125,7 +192,8 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "recognize_probe_map",
                                              return_value=lost_map[3] if lost_map else (False, {})))
             stack.enter_context(patch.object(probe.time, "sleep"))
-            result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary))
+            result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary),
+                                                    forest_preview=forest_preview)
             self.assertFalse(list(Path(temporary).rglob("*.json")), "read-only flow must not write collection state")
         return result, calls, captures
 
@@ -210,7 +278,8 @@ class ProbeFlowTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temporary, \
                  patch.object(daily, "ensure_home", return_value=(True, "home")), \
                  patch.object(daily, "run_chapter_absorb", side_effect=lambda **_: (order.append("absorb") or True, absorb_reason)), \
-                 patch.object(daily, "run_chapter_probe_recheck", side_effect=lambda **_: (order.append("probe") or probe_ok, "audit")):
+                 patch.object(daily, "run_chapter_probe_recheck",
+                              side_effect=lambda **_: (order.append("probe") or probe_ok, "audit")) as audit:
                 root = Path(temporary)
                 if probe_ok:
                     self.assertEqual(daily._execute_daily_phase("chapter_collection", master=daily.MasterLogger(root), run_root=root), absorb_reason)
@@ -218,6 +287,40 @@ class ProbeFlowTests(unittest.TestCase):
                     with self.assertRaises(daily.DailyRunError):
                         daily._execute_daily_phase("chapter_collection", master=daily.MasterLogger(root), run_root=root)
                 self.assertEqual(order, ["absorb", "probe"])
+                self.assertEqual(audit.call_args.kwargs["forest_preview"], True)
+
+    def test_official_preview_turns_only_the_two_map_pages_and_returns_home(self):
+        result, calls, _ = self.run_flow(forest_preview=True)
+        self.assertTrue(result[0], result)
+        self.assertIn("卢戈森林地图预览宝箱 2/3（66%）", result[1])
+        by_key = [key for key, _ in calls]
+        start = by_key.index("probe_verify_map")
+        self.assertEqual(calls[start + 1:start + 3], [
+            ("lugo_forest_preview_next", (990 / 2304, 634 / 1296)),
+            ("lugo_forest_preview_previous", (276 / 2304, 634 / 1296)),
+        ])
+        self.assertEqual(by_key[start + 3:], ["probe_verify_map_back", "probe_restore_tab_one", "probe_return_home"])
+
+    def test_preview_failures_do_not_retry_or_claim_success(self):
+        obstructed = load("chapter-probe-map-after")
+        obstructed.paste("black", (977, 616, 1004, 653))
+        for options, last_input in (
+            ({"preview_source": obstructed}, "probe_verify_map"),
+            ({"fail": "lugo-forest-preview-1"}, "lugo_forest_preview_next"),
+            ({"change": ("lugo-forest-preview-2", "chests", 1)}, "lugo_forest_preview_next"),
+            ({"fail": "lugo-forest-restored-town-1"}, "lugo_forest_preview_previous"),
+            ({"change": ("lugo-forest-restored-town-1", "collected", 1)}, "lugo_forest_preview_previous"),
+            ({"change": ("probe-home-1", "balances", (195001, 120000000, 1216363))}, "probe_return_home"),
+        ):
+            with self.subTest(options=options):
+                result, calls, _ = self.run_flow(forest_preview=True, **options)
+                self.assertFalse(result[0], result)
+                keys = [key for key, _ in calls]
+                self.assertEqual(keys[-1], last_input)
+                self.assertEqual(len(keys), len(set(keys)))
+        result, calls, _ = self.run_flow(forest_preview=True, dry_run=True)
+        self.assertTrue(result[0], result)
+        self.assertEqual(calls, [])
 
 
 class ProbeMapRecoveryTests(unittest.TestCase):
