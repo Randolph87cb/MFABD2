@@ -51,7 +51,7 @@ class SeasonEntryRepairTests(unittest.TestCase):
                 if label == entry_label + "-attempt-1":
                     return False, self.before, {}  # The extra capture must replace this stale frame.
                 image = (menu if label in {entry_label + "-attempt-2", "season-main-return", "mamono-menu-return"}
-                         else self.after if label in {"season-home", "mamono-home-return"} else selection)
+                         else selection)
                 found, details = recognize(image)
                 return found, image, details
 
@@ -59,8 +59,10 @@ class SeasonEntryRepairTests(unittest.TestCase):
                 stack.enter_context(patch.object(season, "find_game_window", return_value=123))
                 stack.enter_context(patch.object(season, "prepare_actionable_home", return_value=(True, self.before, "home")))
                 stack.enter_context(patch.object(season, "_entries", side_effect=lambda im: self.entries[id(im)]))
-                stack.enter_context(patch.object(season, "recognize_season_home", side_effect=lambda im, **k: self.homes[id(im)]))
-                capture = stack.enter_context(patch.object(flow, "safe_capture_client", return_value=self.after))
+                home_check = stack.enter_context(patch.object(
+                    season, "recognize_season_home", side_effect=lambda im, **k: self.homes[id(im)]))
+                capture = stack.enter_context(patch.object(flow, "safe_capture_client",
+                                                           side_effect=[self.after, self.before]))
                 stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
                 stack.enter_context(patch.object(season.time, "sleep"))
                 click = stack.enter_context(patch.object(season, "click_ratio_logged"))
@@ -68,7 +70,8 @@ class SeasonEntryRepairTests(unittest.TestCase):
                 ok, reason = runner(dry_run=False, log_root=Path(directory))
             self.assertTrue(ok, reason)
             self.assertTrue(reason.startswith("skipped:"), reason)
-            capture.assert_called_once()
+            self.assertEqual(capture.call_count, 2)
+            self.assertIs(home_check.call_args.args[0], self.before)
             self.assertEqual(len(click.call_args_list), 5)
             self.assertIs(click.call_args_list[1].args[1], self.after)
             self.assertEqual(click.call_args_list[0].kwargs["key"], click.call_args_list[1].kwargs["key"])
