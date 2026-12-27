@@ -25,6 +25,25 @@ def _roulette_controls(size):
 
 
 class ActivityDispatchTests(unittest.TestCase):
+    def test_activity_list_end_requires_unique_complete_bottom_caption(self) -> None:
+        image = Image.new("RGB", (2304, 1296))
+        for labels, expected in (
+            ([(.62, "登录活动")], False),
+            ([(.62, "登录活动"), (.75, "D-3")], False),
+            ([(.743, "登录活动1+1")], False),
+            ([(.743, "登录活动"), (.746, "其他活动")], False),
+            ([(.743, "登录活动")], True),
+            ([(.744, "登录加成")], True),
+        ):
+            with self.subTest(labels=labels):
+                def read_texts(frame, region):
+                    _, top, _, height = region
+                    return [text for y, text in labels if top <= y <= top + height], {}
+
+                with patch.object(activity_rewards, "_read_texts_at", side_effect=read_texts):
+                    self.assertFalse(activity_rewards._activity_list_at_end(image)[0])
+                    self.assertEqual(activity_rewards._activity_list_at_end(image, unchanged_from=image)[0], expected)
+
     def test_clipped_marked_card_is_scrolled_before_selection(self) -> None:
         path = Path(__file__).parent / "fixtures/recognition/activity-clipped-marked-card-2304x1296.png"
         with Image.open(path) as image:
@@ -1144,6 +1163,95 @@ class ActivityOcrTransitionTests(unittest.TestCase):
 
 
 class ActivityFlowTests(unittest.TestCase):
+    def test_footer_alignment_cannot_hide_reward_below_it_when_list_can_still_scroll(self) -> None:
+        middle, marked, bottom = [Image.new("RGB", (2304, 1296)) for _ in range(3)]
+        badge = {"center": (.266, .344)}
+        actions = []
+        moved = (True, {})
+        stationary = (False, {"mean_difference": 0, "changed_fraction": 0})
+
+        def read_texts(frame, region):
+            return (["登录活动"] if frame is not marked else []), {}
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(activity_rewards, "find_game_window", return_value=1), \
+                patch.object(activity_rewards, "safe_capture_client", side_effect=[middle, marked, bottom]), \
+                patch.object(activity_rewards, "recognize_home_labels", return_value=(False, {})), \
+                patch.object(activity_rewards, "_is_activity_page", return_value=(True, {})), \
+                patch.object(activity_rewards, "_read_texts_at", side_effect=read_texts), \
+                patch.object(activity_rewards, "find_red_exclamation_badges",
+                             side_effect=[[], [badge], [badge], [], [], []]), \
+                patch.object(activity_rewards, "_activity_list_visual_progress", side_effect=[moved, stationary]), \
+                patch.object(activity_rewards, "swipe_ratio_logged", side_effect=lambda *a, **k: actions.append("scroll")), \
+                patch.object(activity_rewards, "_click_marked_activity", return_value=(True, marked, "selected")) as select, \
+                patch.object(activity_rewards, "recognize_activity_kind", return_value=("regular", {})), \
+                patch.object(activity_rewards, "_handle_activity", return_value=(True, bottom, "claimed")), \
+                patch.object(activity_rewards, "_pending_exchange", return_value=(None, None)), \
+                patch.object(activity_rewards, "return_to_home", side_effect=lambda *a, **k: (actions.append("home") or True, "home")), \
+                patch.object(activity_rewards.time, "sleep"):
+            ok, reason = activity_rewards.run_activity_rewards(dry_run=False, log_root=Path(temporary))
+
+        self.assertTrue(ok, reason)
+        self.assertTrue(reason.startswith("completed:"))
+        self.assertEqual(actions, ["scroll", "scroll", "home"])
+        self.assertIs(select.call_args.args[1], marked)
+
+    def test_stationary_end_swipe_keeps_checked_empty_card_in_same_viewport(self) -> None:
+        bottom = Image.new("RGB", (2304, 1296))
+        badge = {"center": (.266, .344)}
+        unchanged = (False, {"mean_difference": 0, "changed_fraction": 0})
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(activity_rewards, "find_game_window", return_value=1), \
+                patch.object(activity_rewards, "safe_capture_client", return_value=bottom), \
+                patch.object(activity_rewards, "recognize_home_labels", return_value=(False, {})), \
+                patch.object(activity_rewards, "_is_activity_page", return_value=(True, {})), \
+                patch.object(activity_rewards, "_read_texts_at", return_value=(["登录活动"], {})), \
+                patch.object(activity_rewards, "find_red_exclamation_badges", return_value=[badge]), \
+                patch.object(activity_rewards, "_activity_list_visual_progress", return_value=unchanged), \
+                patch.object(activity_rewards, "swipe_ratio_logged") as swipe, \
+                patch.object(activity_rewards, "_click_marked_activity", return_value=(True, bottom, "selected")) as select, \
+                patch.object(activity_rewards, "recognize_activity_kind", return_value=("token_exchange", {})), \
+                patch.object(activity_rewards, "_handle_activity", return_value=(False, bottom, "deferred: empty")), \
+                patch.object(activity_rewards, "_verify_inactive_exchange", return_value=(True, bottom)) as verify, \
+                patch.object(activity_rewards, "_pending_exchange", return_value=(None, None)), \
+                patch.object(activity_rewards, "return_to_home", return_value=(True, "home")) as return_home, \
+                patch.object(activity_rewards.time, "sleep"):
+            ok, reason = activity_rewards.run_activity_rewards(dry_run=False, log_root=Path(temporary))
+
+        self.assertTrue(ok, reason)
+        self.assertIn("1 empty exchanges", reason)
+        select.assert_called_once()
+        verify.assert_called_once()
+        swipe.assert_called_once()
+        self.assertNotIn("notification_target", return_home.call_args.kwargs)
+
+    def test_end_swipe_retry_compares_against_the_latest_viewport(self) -> None:
+        before = Image.new("RGB", (2304, 1296), "black")
+        bottom = Image.new("RGB", before.size, "white")
+
+        def measure(source, current):
+            if source.getpixel((0, 0)) == current.getpixel((0, 0)):
+                return False, {"mean_difference": 0, "changed_fraction": 0}
+            return False, {"mean_difference": 7, "changed_fraction": .13}
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(activity_rewards, "find_game_window", return_value=1), \
+                patch.object(activity_rewards, "safe_capture_client", side_effect=[before, bottom, bottom]), \
+                patch.object(activity_rewards, "recognize_home_labels", return_value=(False, {})), \
+                patch.object(activity_rewards, "_is_activity_page", return_value=(True, {})), \
+                patch.object(activity_rewards, "_read_texts_at", return_value=(["登录活动"], {})), \
+                patch.object(activity_rewards, "find_red_exclamation_badges", return_value=[]), \
+                patch.object(activity_rewards, "_activity_list_visual_progress", side_effect=measure), \
+                patch.object(activity_rewards, "swipe_ratio_logged") as swipe, \
+                patch.object(activity_rewards, "_pending_exchange", return_value=(None, None)), \
+                patch.object(activity_rewards, "return_to_home", return_value=(True, "home")) as return_home, \
+                patch.object(activity_rewards.time, "sleep"):
+            ok, reason = activity_rewards.run_activity_rewards(dry_run=False, log_root=Path(temporary))
+
+        self.assertTrue(ok, reason)
+        self.assertEqual(swipe.call_count, 2)
+        return_home.assert_called_once()
+
     def test_only_clipped_badge_scrolls_before_any_card_selection(self) -> None:
         image = Image.new("RGB", (2304, 1296))
         clipped = {"center": (.266, .747)}; visible = {"center": (.266, .344)}

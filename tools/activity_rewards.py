@@ -71,7 +71,9 @@ ACTIVITY_LIST_VISUAL_REGION = (0.175, 0.255, 0.080, 0.485)
 # Keep the strip narrow so artwork elsewhere cannot satisfy the detector.
 ACTIVITY_LIST_BADGE_REGION = (0.255, 0.170, 0.025, 0.620)
 ACTIVITY_LIST_TEXT_REGION = (0.168, 0.245, 0.105, 0.515)
-ACTIVITY_LIST_END_REGION = (0.168, 0.550, 0.105, 0.210)
+# OCR only the caption band of a card aligned to the bottom of the viewport.
+# The same login labels can occur farther up the scrollable list.
+ACTIVITY_LIST_END_REGION = (0.168, 0.725, 0.105, 0.035)
 # Read the complete detail panel, including titles below the artwork. Exclude
 # the left card list so its event name cannot masquerade as the selected detail.
 ACTIVITY_DETAIL_IDENTITY_REGION = (0.285, 0.245, 0.565, 0.515)
@@ -499,12 +501,23 @@ def _activity_detail_progressed(before_texts: list[str], after_texts: list[str])
     )
 
 
-def _activity_list_at_end(image: Image.Image) -> tuple[bool, dict[str, Any]]:
+def _activity_list_at_end(
+    image: Image.Image, *, unchanged_from: Image.Image | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """A complete footer is only an end marker after a stationary swipe."""
     texts, details = _read_texts_at(image, ACTIVITY_LIST_END_REGION)
     normalized = [_normalized_ui_text(text) for text in texts]
     markers = ("登录加成", "登录活动")
-    found = any(marker in text for text in normalized for marker in markers)
-    return found, {**details, "markers": markers, "normalized_texts": normalized}
+    candidate = len(normalized) == 1 and normalized[0] in markers
+    previous = []
+    if candidate and unchanged_from is not None:
+        before_texts, _ = _read_texts_at(unchanged_from, ACTIVITY_LIST_END_REGION)
+        previous = [_normalized_ui_text(text) for text in before_texts]
+    found = candidate and normalized == previous
+    return found, {**details, "region": ACTIVITY_LIST_END_REGION,
+                   "markers": markers, "normalized_texts": normalized,
+                   "footer_candidate": candidate, "stationary_swipe": unchanged_from is not None,
+                   "previous_footer": previous}
 
 
 def _read_activity_card_identity(
@@ -1714,6 +1727,7 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
     deferred: list[str] = []
     deferred_cards: list[tuple[float, Image.Image, bool]] = []
     inactive_exchanges = 0
+    unchanged_from = None
     for cycle in range(1, MAX_SCAN_CYCLES + 1):
         is_page, page_details = _is_activity_page(image)
         logger.event(
@@ -1741,6 +1755,7 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
         logger.event(action="scan_activity_badges", cycle=cycle, count=len(badges), badges=badges,
                      clipped=len(all_badges) - len(visible_badges), deferred=len(visible_badges) - len(badges))
         if badges:
+            unchanged_from = None
             selected, image, reason = _click_marked_activity(
                 hwnd, image, badges[0], logger=logger, dry_run=False,
                 selection_label=f"activity-selected-{cycle}",
@@ -1793,7 +1808,7 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             deferred_cards = [card for card in deferred_cards if not card[2]]
             continue
 
-        at_end, end_details = _activity_list_at_end(image)
+        at_end, end_details = _activity_list_at_end(image, unchanged_from=unchanged_from)
         if len(all_badges) > len(visible_badges):
             at_end = False  # A clipped marked card still requires inspection.
         logger.event(
@@ -1907,6 +1922,7 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 return False, retry_reason
             reentries += 1
             swipes = 0
+            unchanged_from = None
             logger.event(
                 action="activity_scan_reentered",
                 reentries=reentries,
@@ -1938,7 +1954,6 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             swipes += 1
             time.sleep(POLL_INTERVAL)
             image = safe_capture_client(hwnd, logger=logger)
-            deferred_cards.clear()
             if not _is_activity_page(image)[0]:
                 reason = "activity title was lost while scrolling the activity list"
                 logger.failure(reason)
@@ -1946,8 +1961,18 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
             next_badges = find_red_exclamation_badges(image, ACTIVITY_LIST_BADGE_REGION)
             after_identity = _activity_list_identity(image)
             progressed, visual_details = _activity_list_visual_progress(before_scroll, image)
+            stationary = (
+                not progressed
+                and visual_details.get("mean_difference", float("inf")) <= 3
+                and visual_details.get("changed_fraction", float("inf")) <= .02
+            )
+            unchanged_from = before_scroll if stationary else None
+            # A probe at the end does not invalidate checks on cards that
+            # remained in the same viewport. Movement still invalidates them.
+            if not stationary:
+                deferred_cards.clear()
             after_path = logger.save_image(image, f"scroll-{cycle}-attempt-{attempt}-after.png")
-            at_end, end_details = _activity_list_at_end(image)
+            at_end, end_details = _activity_list_at_end(image, unchanged_from=unchanged_from)
             logger.event(
                 action="activity_scroll_result",
                 cycle=cycle,
@@ -1962,10 +1987,14 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 at_end=at_end,
                 end_details=end_details,
             )
-            if not next_badges and not progressed and not at_end:
-                if attempt < 2:
+            has_unhandled_badge = any(not deferred_here(badge) for badge in next_badges)
+            if not has_unhandled_badge and not progressed and not at_end:
+                if attempt < 2 and swipes < MAX_ACTIVITY_SWIPES:
                     logger.event(action="retry_swipe", cycle=cycle, attempt=attempt + 1,
-                                 reason="activity title confirmed and card region unchanged")
+                                 reason="activity title confirmed but movement and end are unverified")
+                    before_scroll = image.copy()
+                    before_identity = after_identity
+                    before_path = after_path
                     continue
                 reason = "活动列表滑动后卡片区域图像未确认变化，未判定完成"
                 logger.failure(reason)
