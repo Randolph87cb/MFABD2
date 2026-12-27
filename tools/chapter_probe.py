@@ -6,6 +6,9 @@ import re
 import time
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 import chapter_collection as chapter
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
@@ -83,6 +86,112 @@ def run_lugo_forest_preview(image, town, *, click, two, logger):
     if (restored["collected"], restored["limit"]) != (town["collected"], town["limit"]):
         raise RuntimeError("返回卢戈镇后探查计数变化；停止输入")
     return image, restored, progress
+
+
+def recognize_lugo_portal_page(image):
+    """Read the demonstrated town or forest page of the field's magic circle."""
+    state, details = chapter.recognize_chapter_page(image)
+    if details.get("error"):
+        return "unknown", details
+    entries = details["texts"]
+    if not chapter._one(entries, "移动魔法阵", (300, 30, 510, 90)):
+        return "unknown", {}
+
+    def matches(name, box):
+        return chapter._difference(image, "chapter-portal-" + name, box) < 8
+
+    if not matches("back", (143, 34, 184, 87)):
+        return "unknown", {"error": "magic circle back control unverified"}
+    if state == "portal":
+        if (chapter._one(entries, "村长家", (1210, 398, 1280, 430))
+                and chapter._one(entries, "小镇广场", (1180, 585, 1260, 614))
+                and matches("next", (1825, 587, 1873, 660))):
+            return "town", {}
+        return "unknown", {"error": "town magic circle layout unverified"}
+    if (chapter._one(entries, r"战斗[IΙⅠ]卢戈森林", (1030, 1150, 1280, 1215), min_score=.90)
+            and chapter._one(entries, "卢戈森林深处", (865, 576, 970, 612))
+            and chapter._one(entries, "草药田", (1315, 583, 1400, 617))
+            and matches("previous", (432, 587, 480, 660))
+            and matches("numbered", (932, 603, 1017, 731))
+            and matches("grey", (1215, 760, 1277, 825))):
+        return "forest", {"numbered_waypoint": 1, "grey_waypoints": 1}
+    return "unknown", {"error": "forest magic circle identity, controls or markers unverified"}
+
+
+def _match_town_home_icon(image):
+    # The house is opaque white, but the visible scene behind it can change
+    # when the same town reloads. Match the house silhouette in both directions.
+    with Image.open(chapter.ASSETS / "chapter-portal-home.png") as source:
+        expected = np.min(np.asarray(source.convert("RGB")), axis=2) >= 225
+    actual = np.min(np.asarray(image.convert("RGB").crop((2133, 50, 2176, 94))), axis=2) >= 225
+    union = np.count_nonzero(actual | expected)
+    return union > 0 and np.count_nonzero(actual & expected) >= .95 * union
+
+
+def run_lugo_forest_portal_recheck(image, source, town, *, click, wait, two, logger):
+    """Use only the observed ground circle, page arrows, mini-map and back controls."""
+    def guarded(read, label):
+        def observe(frame):
+            found, details = read(frame)
+            if error := details.get("error"):
+                screenshot = logger.save_image(frame, f"{label}-blocked.png")
+                logger.event(action="lugo_forest_portal_blocked", label=label, error=error, screenshot=str(screenshot))
+                raise RuntimeError(f"{label} 已停止输入：{error}")
+            return found, details
+        return observe
+
+    def portal(expected):
+        def read(frame):
+            state, details = recognize_lugo_portal_page(frame)
+            return state == expected, details
+        return guarded(read, "lugo-portal-" + expected)
+
+    def town_field(frame):
+        _, details = recognize_probe_map(frame)
+        found = (details.get("state") == "field" and details.get("scene") == "circle"
+                 and not details.get("network_loading"))
+        return found, details
+
+    def require_control(frame, name, matched):
+        if not matched:
+            screenshot = logger.save_image(frame, f"lugo-portal-{name}-blocked.png")
+            logger.event(action="lugo_forest_portal_blocked", control=name, screenshot=str(screenshot))
+            raise RuntimeError(f"移动魔法阵返回路径的 {name} 控件未确认；停止输入")
+
+    # The direct ground control was exercised in this spawn. Other safe town
+    # spawns can continue the existing return path without opening a portal.
+    if source.get("scene") != "circle" or not source.get("ground_portal"):
+        logger.event(action="lugo_forest_portal_skipped", reason="verified ground circle not available")
+        return image, None
+    found, observed = town_field(image)
+    if not found or not observed.get("ground_portal"):
+        raise RuntimeError("卢戈镇魔法阵来源未确认；停止输入")
+
+    click(image, observed["portal_point"], "lugo_portal_open")
+    image, _ = wait(portal("town"), "lugo-portal-town")
+    click(image, (1845, 625), "lugo_portal_next")
+    fields = ("numbered_waypoint", "grey_waypoints")
+    image, reading = two(portal("forest"), "lugo-portal-forest", fields)
+    click(image, (455, 624), "lugo_portal_previous")
+    image, _ = wait(portal("town"), "lugo-portal-restored-town")
+    click(image, (161, 59), "lugo_portal_close")
+    image, field = wait(guarded(town_field, "lugo-portal-return-field"), "lugo-portal-return-field")
+    if not chapter._one(field["texts"], "M", (225, 275, 270, 315)):
+        raise RuntimeError("关闭移动魔法阵后小地图控件未确认；停止输入")
+    require_control(image, "minimap",
+                    chapter._difference(image, "chapter-portal-minimap", (193, 160, 295, 243)) < 8)
+    click(image, (248, 198), "lugo_portal_verify_map")
+    label = "lugo-portal-verify-map"
+    counters = ("collected", "limit")
+    image, restored = two(guarded(recognize_probe_map, label), label, counters)
+    if any(restored[key] != town[key] for key in counters):
+        raise RuntimeError("关闭移动魔法阵后探查计数变化；停止输入")
+    require_control(image, "map-back",
+                    chapter._difference(image, "chapter-portal-map-back", (190, 33, 234, 88)) < 8)
+    click(image, (207, 62), "lugo_portal_verify_map_back")
+    image, _ = wait(guarded(town_field, "lugo-portal-final-field"), "lugo-portal-final-field")
+    require_control(image, "home", _match_town_home_icon(image))
+    return image, reading
 
 
 def recognize_probe_talent(image):
@@ -165,11 +274,12 @@ def return_probe_map(hwnd, image, *, logger, expected):
     raise RuntimeError("probe-final-field unverified; no further input")
 
 
-def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: bool = False):
+def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: bool = False,
+                              forest_portal: bool = False):
     """Home → known town/map → basic probe card → unchanged map/home.
 
-    The official run also reads the adjacent forest map preview before returning
-    from town. These audits never write collection state or click a skill card.
+    The official run also reads the forest map and portal previews. These audits
+    never write collection state or click a skill card or destination marker.
     """
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="chapter_probe_recheck", dry_run=dry_run)
@@ -214,8 +324,9 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
         ok, image, reason = prepare_actionable_home(hwnd, logger=logger, dry_run=dry_run)
         if not ok:
             stop(reason)
-        recognize_home = recognize_season_home if forest_preview else recognize_probe_home
-        home_field = "balances" if forest_preview else "balance"
+        full_balance_check = forest_preview or forest_portal
+        recognize_home = recognize_season_home if full_balance_check else recognize_probe_home
+        home_field = "balances" if full_balance_check else "balance"
         found, home_before = recognize_home(image)
         logger.event(action="probe_home_check", found=found, details=home_before)
         if not found:
@@ -226,7 +337,7 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
         image, home_stable = wait(recognize_home, "probe-home-before")
         if home_stable[home_field] != home_before[home_field]:
             stop("探查复核前主页两帧余额变化")
-        home_potions = home_before["balances"][2] if forest_preview else home_before["balance"]
+        home_potions = home_before["balances"][2] if full_balance_check else home_before["balance"]
         click(image, (2033, 1170), "probe_collection_entry")
         image, details = wait(page({"collection", "chapter_card"}), "probe-collection")
         if details["state"] == "collection":
@@ -257,7 +368,11 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
             image, after, progress = run_lugo_forest_preview(image, after, click=click, two=two, logger=logger)
         image, _ = return_probe_map(hwnd, image, logger=logger, expected=after)
         click(image, (2008, 1214), "probe_restore_tab_one")
-        image, _ = wait(recognize_probe_return_field, "probe-tab-one")
+        image, source = wait(recognize_probe_return_field, "probe-tab-one")
+        portal_reading = None
+        if forest_portal:
+            image, portal_reading = run_lugo_forest_portal_recheck(
+                image, source, after, click=click, wait=wait, two=two, logger=logger)
         click(image, (2157, 68), "probe_return_home")
         image, home_after = two(recognize_home, "probe-home", (home_field,))
         if home_after[home_field] != home_before[home_field]:
@@ -268,6 +383,11 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
             logger.event(action="lugo_forest_preview_readonly", area="战斗 I 卢戈森林",
                          **progress, teleport_verified=False, returned_home=True)
             reason += f"；卢戈森林地图预览宝箱 {progress['chests']}/{progress['limit']}（{progress['percent']}%）"
+        if portal_reading is not None:
+            logger.event(action="lugo_forest_portal_readonly", area="战斗 I 卢戈森林",
+                         **portal_reading, travelled=False, returned_home=True)
+            reason += (f"；卢戈森林移动魔法阵显示编号 {portal_reading['numbered_waypoint']} "
+                       f"与 {portal_reading['grey_waypoints']} 个灰色点位")
         logger.event(action="stop", result="success", reason=reason, cast=False)
         return True, reason
     except Exception as exc:

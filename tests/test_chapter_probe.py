@@ -139,13 +139,82 @@ class ForestPreviewRecognitionTests(unittest.TestCase):
         self.assertEqual(clicks, ["lugo_forest_preview_next"])
 
 
+class ForestPortalRecognitionTests(unittest.TestCase):
+    def test_two_native_frames_read_numbered_and_grey_markers(self):
+        for name in ("chapter-lugo-forest-portal-1", "chapter-lugo-forest-portal-2"):
+            self.assertEqual(probe.recognize_lugo_portal_page(load(name)),
+                             ("forest", {"numbered_waypoint": 1, "grey_waypoints": 1}))
+
+    def test_adjacent_and_obstructed_pages_do_not_prove_portal_reading(self):
+        forest = load("chapter-lugo-forest-portal-2")
+        for frame in (load("chapter-lugo-forest-preview-2"), load("chapter-map-submenu"),
+                      load("chapter-portal"), ImageEnhance.Brightness(forest).enhance(.45),
+                      forest.resize((1152, 648))):
+            self.assertNotEqual(probe.recognize_lugo_portal_page(frame)[0], "forest")
+        for box in ((143, 34, 184, 87), (432, 587, 480, 660),
+                    (932, 603, 1017, 731), (1215, 760, 1277, 825)):
+            obscured = forest.copy()
+            obscured.paste("black", box)
+            self.assertEqual(probe.recognize_lugo_portal_page(obscured)[0], "unknown")
+
+    def test_home_icon_survives_scene_changes_but_requires_complete_shape(self):
+        box = (2133, 50, 2176, 94)
+        with Image.open(probe.chapter.ASSETS / "chapter-portal-home.png") as source:
+            control = source.convert("RGB")
+        changed_background = Image.new("RGB", control.size)
+        changed_background.putdata([pixel if min(pixel) >= 225 else (65, 110, 155)
+                                    for pixel in control.getdata()])
+        frame = Image.new("RGB", (2304, 1296))
+        frame.paste(changed_background, box)
+        self.assertTrue(probe._match_town_home_icon(frame))
+        frame.paste("black", (2133, 50, 2157, 94))
+        self.assertFalse(probe._match_town_home_icon(frame))
+        frame.paste("white", box)
+        self.assertFalse(probe._match_town_home_icon(frame))
+
+    def test_live_poll_stops_at_a_dangerous_portal_frame(self):
+        forest = load("chapter-lugo-forest-portal-2")
+        entries = probe.chapter._entries(forest)
+        reads = []
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch("reward_flow.safe_capture_client", side_effect=[forest, forest]) as capture, \
+             patch.object(probe.chapter, "_entries") as ocr, \
+             patch.object(probe, "recognize_probe_map", return_value=(False, {
+                 "state": "field", "scene": "circle", "ground_portal": True, "portal_point": (1010, 678)})):
+            ocr.side_effect = [entries + [(1130, 630, "自动移动", .99)], entries]
+            logger = probe.RunLogger(Path(temporary))
+
+            def wait(recognize, label):
+                if label == "lugo-portal-town":
+                    return forest, {}
+                return probe.wait_for_recognition(1, logger=logger, label=label, recognize=recognize)
+
+            def two(recognize, label, fields):
+                return wait(recognize, label)
+
+            with self.assertRaisesRegex(RuntimeError, "unsafe or obstructing page"):
+                probe.run_lugo_forest_portal_recheck(
+                    forest, {"scene": "circle", "ground_portal": True, "portal_point": (1010, 678)},
+                    {"collected": 0, "limit": 3},
+                    click=lambda image, point, key: reads.append(key), wait=wait, two=two, logger=logger)
+            self.assertTrue((Path(temporary) / "lugo-portal-forest-blocked.png").is_file())
+        self.assertEqual(capture.call_count, 1)
+        self.assertEqual(reads, ["lugo_portal_open", "lugo_portal_next"])
+
+
 class ProbeFlowTests(unittest.TestCase):
     def run_flow(self, *, fail=None, change=None, nonempty=False, dry_run=False, no_window=False,
-                 collection_image=None, lost_map=None, forest_preview=False, preview_source=None):
+                 collection_image=None, lost_map=None, forest_preview=False, preview_source=None,
+                 forest_portal=False, ground_portal=True, obscured_control=None):
         home = load("chapter-probe-home")
         calls = []
         captures = []
         balances = (195000, 120000000, 1216363)
+        portal_controls = {
+            "lugo-portal-return-field": ("minimap", (193, 160)),
+            "lugo-portal-verify-map-2": ("map-back", (190, 33)),
+            "lugo-portal-final-field": ("home", (2133, 50)),
+        }
 
         def wait(hwnd, *, recognize, label, **kwargs):
             captures.append(label)
@@ -168,10 +237,24 @@ class ProbeFlowTests(unittest.TestCase):
                 details = {"chests": 2, "limit": 3, "percent": 66}
             elif label.startswith("lugo-forest-restored-town-"):
                 details = {"collected": 0, "limit": 3}
+            elif label == "probe-tab-one" and forest_portal:
+                details.update(scene="circle", ground_portal=ground_portal, portal_point=(1010, 678))
+            elif label.startswith("lugo-portal-forest-"):
+                details = {"numbered_waypoint": 1, "grey_waypoints": 1}
+            elif label.startswith("lugo-portal-verify-map-"):
+                details = {"collected": 0, "limit": 3}
+            elif label == "lugo-portal-return-field":
+                details = {"texts": [(248, 297, "M", .99)]}
             elif label.startswith("probe-talent-"):
                 details = {"cost": 2, "balance": 1216363}
             elif label.startswith("probe-home"):
                 details = {"balance": 1216363, "balances": balances}
+            if label in portal_controls:
+                name, position = portal_controls[label]
+                frame = Image.new("RGB", home.size)
+                if name != obscured_control:
+                    with Image.open(probe.chapter.ASSETS / f"chapter-portal-{name}.png") as control:
+                        frame.paste(control, position)
             if change and label == change[0]:
                 details[change[1]] = change[2]
             return label != fail, frame, details
@@ -189,11 +272,13 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "safe_capture_client", return_value=home))
             stack.enter_context(patch.object(probe.chapter, "safe_capture_client",
                                              return_value=lost_map[2] if lost_map else home))
+            field_reading = {"state": "field", "scene": "circle",
+                             "ground_portal": True, "portal_point": (1010, 678)}
             stack.enter_context(patch.object(probe, "recognize_probe_map",
-                                             return_value=lost_map[3] if lost_map else (False, {})))
+                                             return_value=lost_map[3] if lost_map else (False, field_reading)))
             stack.enter_context(patch.object(probe.time, "sleep"))
             result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary),
-                                                    forest_preview=forest_preview)
+                                                    forest_preview=forest_preview, forest_portal=forest_portal)
             self.assertFalse(list(Path(temporary).rglob("*.json")), "read-only flow must not write collection state")
         return result, calls, captures
 
@@ -288,6 +373,49 @@ class ProbeFlowTests(unittest.TestCase):
                         daily._execute_daily_phase("chapter_collection", master=daily.MasterLogger(root), run_root=root)
                 self.assertEqual(order, ["absorb", "probe"])
                 self.assertEqual(audit.call_args.kwargs["forest_preview"], True)
+                self.assertEqual(audit.call_args.kwargs["forest_portal"], True)
+
+    def test_portal_audit_verifies_original_map_and_does_not_select_a_destination(self):
+        result, calls, _ = self.run_flow(forest_preview=True, forest_portal=True)
+        self.assertTrue(result[0], result)
+        self.assertIn("显示编号 1 与 1 个灰色点位", result[1])
+        start = next(i for i, (key, _) in enumerate(calls) if key == "probe_restore_tab_one")
+        self.assertEqual(calls[start + 1:], [
+            (key, (x / 2304, y / 1296)) for key, (x, y) in (
+                ("lugo_portal_open", (1010, 678)),
+                ("lugo_portal_next", (1845, 625)),
+                ("lugo_portal_previous", (455, 624)),
+                ("lugo_portal_close", (161, 59)),
+                ("lugo_portal_verify_map", (248, 198)),
+                ("lugo_portal_verify_map_back", (207, 62)),
+                ("probe_return_home", (2157, 68)),
+            )
+        ])
+        result, calls, _ = self.run_flow(forest_portal=True, ground_portal=False)
+        self.assertTrue(result[0], result)
+        self.assertEqual(calls[-1][0], "probe_return_home")
+        self.assertFalse(any(key.startswith("lugo_portal") for key, _ in calls))
+
+    def test_portal_failures_stop_before_the_next_input(self):
+        for options, last_input in (
+            ({"fail": "lugo-portal-town"}, "lugo_portal_open"),
+            ({"change": ("lugo-portal-forest-2", "grey_waypoints", 0)}, "lugo_portal_next"),
+            ({"fail": "lugo-portal-restored-town"}, "lugo_portal_previous"),
+            ({"fail": "lugo-portal-return-field"}, "lugo_portal_close"),
+            ({"change": ("lugo-portal-return-field", "texts", [])}, "lugo_portal_close"),
+            ({"obscured_control": "minimap"}, "lugo_portal_close"),
+            ({"fail": "lugo-portal-verify-map-2"}, "lugo_portal_verify_map"),
+            ({"change": ("lugo-portal-verify-map-1", "collected", 1)}, "lugo_portal_verify_map"),
+            ({"obscured_control": "map-back"}, "lugo_portal_verify_map"),
+            ({"fail": "lugo-portal-final-field"}, "lugo_portal_verify_map_back"),
+            ({"obscured_control": "home"}, "lugo_portal_verify_map_back"),
+        ):
+            with self.subTest(options=options):
+                result, calls, _ = self.run_flow(forest_portal=True, **options)
+                self.assertFalse(result[0], result)
+                keys = [key for key, _ in calls]
+                self.assertEqual(keys[-1], last_input)
+                self.assertEqual(len(keys), len(set(keys)))
 
     def test_official_preview_turns_only_the_two_map_pages_and_returns_home(self):
         result, calls, _ = self.run_flow(forest_preview=True)
