@@ -5,12 +5,13 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageDraw, ImageFilter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import daily_automation as daily
+import reward_flow
 from free_gacha import classify_state, _overlay_border_coverage
 from game_text_recognition import LabelRecognitionSession, recognize_home_ad_labels
 
@@ -43,6 +44,63 @@ class HomeAdRecoveryTests(unittest.TestCase):
                 matched, details = recognize_home_ad_labels(image, session=session)
         self.assertTrue(matched)
         self.assertTrue(details["crop_reread"])
+
+    def test_return_wait_clears_recorded_ad_and_verifies_fresh_home(self):
+        with ExitStack() as stack:
+            frames = [stack.enter_context(Image.open(FIXTURES / name)).convert("RGB") for name in (
+                "home-promotion-transition-20261126.png", "home-ad-visible-menu-20261126.png",
+                "home-black-video-background.png")]
+            stack.enter_context(patch.object(reward_flow, "safe_capture_client", side_effect=frames))
+            stack.enter_context(patch.object(reward_flow.time, "sleep"))
+            click = stack.enter_context(patch.object(reward_flow, "click_ratio_logged"))
+            logger = MagicMock()
+            ok, image, details = reward_flow.wait_for_returned_home(123, logger=logger, label="return")
+        self.assertTrue(ok)
+        self.assertIs(image, frames[-1])
+        self.assertEqual(details["state"], "real_home")
+        click.assert_called_once_with(123, frames[1], reward_flow.CLICK_POINTS["dismiss_overlay"],
+                                      key="dismiss_overlay", logger=logger)
+        self.assertEqual([entry.kwargs["found"] for entry in logger.event.call_args_list],
+                         [False, False, True])
+
+    def test_return_wait_leaves_unknown_and_unverified_overlays_alone(self):
+        for state, rule, clicks in (("unknown", None, 0),
+                                    ("blocking_ad_overlay", "blocking_overlay_brightness", 0),
+                                    ("blocking_ad_overlay", "home_ad_suppression_control", 2),
+                                    ("loading", None, 0), ("network_timeout", None, 0)):
+            with self.subTest(state=state, rule=rule), ExitStack() as stack:
+                elapsed = [0.0]
+                captures = []
+                stack.enter_context(patch.object(reward_flow, "MAX_NON_DOWNLOAD_WAIT", 12))
+                stack.enter_context(patch.object(reward_flow.time, "monotonic", side_effect=lambda: elapsed[0]))
+                def sleep(seconds):
+                    elapsed[0] += seconds
+                stack.enter_context(patch.object(reward_flow.time, "sleep", side_effect=sleep))
+                stack.enter_context(patch.object(reward_flow, "safe_capture_client",
+                                                 side_effect=lambda *a, **k: captures.append(elapsed[0])))
+                click = stack.enter_context(patch.object(reward_flow, "click_ratio_logged"))
+                evidence = {"state": state, "state_details": {"classification_rule": rule}}
+                ok, _, details = reward_flow.wait_for_returned_home(
+                    123, logger=MagicMock(), label="return", timeout=6,
+                    recognize=MagicMock(return_value=(False, evidence)))
+                self.assertFalse(ok)
+                self.assertEqual(details["state"], state)
+                self.assertEqual(click.call_count, clicks)
+                self.assertEqual(elapsed[0], {"loading": 12, "network_timeout": 0}.get(state, 6))
+                self.assertLess(max(captures), 12)
+
+    def test_return_wait_cannot_accept_home_read_after_hard_limit(self):
+        with patch.object(reward_flow.time, "monotonic", side_effect=[0, 601, 601]), \
+                patch.object(reward_flow, "safe_capture_client") as capture, \
+                patch.object(reward_flow, "click_ratio_logged") as click:
+            logger = MagicMock()
+            ok, image, _ = reward_flow.wait_for_returned_home(
+                123, logger=logger, label="return", recognize=MagicMock(return_value=(True, {"state": "real_home"})))
+        self.assertFalse(ok)
+        self.assertIs(image, capture.return_value)
+        self.assertFalse(logger.event.call_args_list[0].kwargs["found"])
+        self.assertEqual(logger.event.call_args.kwargs["action"], "wait_timeout")
+        click.assert_not_called()
 
     def test_ad_artwork_without_suppression_control_is_not_text_evidence(self):
         with Image.open(FIXTURES / "home-ad-visible-menu-20261126.png") as source:

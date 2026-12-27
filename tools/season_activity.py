@@ -13,7 +13,7 @@ from chapter_collection import _crop_text, _difference, _entries, _one
 from free_gacha import RunLogger, classify_state
 from open_game import find_game_window
 from reward_flow import (_recognize_actionable_home, click_ratio_logged, navigate_from_home,
-                         prepare_actionable_home, wait_for_recognition)
+                         prepare_actionable_home, wait_for_recognition, wait_for_returned_home)
 
 
 LOCKED_CROPS = {
@@ -246,9 +246,10 @@ def return_from_season(hwnd, image, *, logger):
         return False, "赛季返回控件未确认；未输入"
     click_ratio_logged(hwnd, image, (208 / 2304, 60 / 1296),
                        key="season_return_home", logger=logger)
-    ok, _, _ = _wait_for_season_recognition(hwnd, logger=logger, label="season-recovery-home",
-                                    timeout=45, recognize=_recognize_actionable_home)
-    return ok, "returned to real_home" if ok else "赛季返回主页未确认；停止输入"
+    ok, _, details = wait_for_returned_home(hwnd, logger=logger, label="season-recovery-home")
+    if ok:
+        return True, "returned to real_home"
+    return False, f"赛季返回主页未确认（{details['state']}）；停止输入"
 
 
 def run_season_battle_recheck(*, dry_run: bool, log_root: Path):
@@ -307,7 +308,10 @@ def run_season_battle_recheck(*, dry_run: bool, log_root: Path):
         click(image, (208, 60), "season_normal_back")
         image, _ = wait(page("main"), "season-main-return")
         click(image, (208, 60), "season_return_home")
-        image, after = wait(recognize_season_home, "season-home")
+        ok, _, after = wait_for_returned_home(hwnd, logger=logger, label="season-home",
+                                             recognize=recognize_season_home)
+        if not ok:
+            raise RuntimeError("赛季返回主页或主页余额未确认")
         if before["balances"] != after["balances"]:
             raise RuntimeError("赛季只读返回后主页余额变化")
         if "reading" not in second:
@@ -468,7 +472,10 @@ def run_mamono_preparation_recheck(*, dry_run: bool, log_root: Path):
         click(image, 208, 60, "mamono_back")
         image, _ = wait(recognize_mamono_menu, "mamono-menu-return")
         click(image, 208, 60, "mamono_home")
-        _, after = wait(recognize_season_home, "mamono-home-return")
+        ok, _, after = wait_for_returned_home(hwnd, logger=logger, label="mamono-home-return",
+                                             recognize=recognize_season_home)
+        if not ok:
+            raise RuntimeError("魔兽复核返回主页或主页余额未确认")
         if before["balances"] != after["balances"]:
             raise RuntimeError("魔兽只读复核返回主页余额变化")
         if second["period_state"] == "preparation":

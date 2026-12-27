@@ -273,6 +273,7 @@ class SeasonFlowTests(unittest.TestCase):
                                 ("recognize_season_home", (not bad_start, {"balances": (1, 2, 3)}))):
                 stack.enter_context(patch.object(season, name, return_value=value))
             stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+            stack.enter_context(patch.object(season, "wait_for_returned_home", side_effect=wait))
             stack.enter_context(patch("reward_flow.safe_capture_client", return_value=image))
             stack.enter_context(patch("reward_flow._recognize_actionable_home", return_value=(False, {})))
             stack.enter_context(patch.object(season, "recognize_season_page", return_value=("unknown", {})))
@@ -305,8 +306,9 @@ class SeasonFlowTests(unittest.TestCase):
                 stack.enter_context(patch.object(season, "recognize_season_navigation",
                                                 return_value=("normal_selection", {})))
                 def wait(*args, label, **kwargs):
-                    return label != failure, image, {}
+                    return label != failure, image, {"state": "unknown"}
                 stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+                stack.enter_context(patch.object(season, "wait_for_returned_home", side_effect=wait))
                 click = stack.enter_context(patch.object(season, "click_ratio_logged"))
                 ok, _ = season.return_from_season(123, image, logger=None)
                 self.assertEqual(ok, failure is None)

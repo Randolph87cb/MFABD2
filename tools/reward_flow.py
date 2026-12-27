@@ -333,6 +333,49 @@ def wait_for_recognition(
         time.sleep(poll.next_delay(remaining=deadline - now))
 
 
+def wait_for_returned_home(
+    hwnd: int, *, logger: RunLogger, label: str, timeout: float = RETURN_HOME_TIMEOUT,
+    recognize: Recognition | None = None,
+) -> tuple[bool, Image.Image, dict[str, Any]]:
+    """Verify home after a return input, clearing a text-confirmed ad on the way."""
+    recognize = recognize or _recognize_actionable_home
+    started = time.monotonic()
+    limit = started + MAX_NON_DOWNLOAD_WAIT
+    deadline = min(started + timeout, limit)
+    poll = AdaptivePoll()
+    dismissals = 0
+    sample = 0
+    while sample == 0 or time.monotonic() < limit:
+        image = safe_capture_client(hwnd, logger=logger)
+        actionable, details = recognize(image)
+        state = details.get("state", "unknown")
+        sample += 1
+        screenshot = logger.save_image(image, f"{label}-{sample:02d}.png")
+        now = time.monotonic()
+        logger.event(action="wait_recognition", label=label, sample=sample, found=actionable and now < limit,
+                     details=details, screenshot=str(screenshot))
+        if now >= limit:
+            break
+        if actionable or state == "network_timeout":
+            return actionable, image, details
+
+        if state in {"loading", "restaurant_loading"}:
+            deadline = min(now + timeout, limit)
+        if time.monotonic() >= deadline:
+            break
+        if (state == "blocking_ad_overlay" and dismissals < 2
+                and details.get("state_details", {}).get("classification_rule") == "home_ad_suppression_control"):
+            # Dismiss outside the ad. The seven-day preference is left alone.
+            click_ratio_logged(hwnd, image, CLICK_POINTS["dismiss_overlay"],
+                               key="dismiss_overlay", logger=logger)
+            dismissals += 1
+            poll.reset()
+        time.sleep(poll.next_delay(remaining=deadline - time.monotonic()))
+    logger.event(action="wait_timeout", label=label, seconds=round(time.monotonic() - started),
+                 screenshot=str(screenshot))
+    return False, image, details
+
+
 def navigate_from_home(hwnd, image, point, *, key, recognize, label, logger,
                        dry_run=False, timeout=30.0, attempts=2, click=None, wait=None):
     """Retry navigation once only on a fresh, verified actionable source page.

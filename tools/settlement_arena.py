@@ -8,9 +8,10 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from chapter_collection import _entries, _one, _crop_text, game_day_key
-from daily_settlement import _bright, _open, _click, _wait, recognize_settlement_page
+from daily_settlement import SettlementNetworkTimeout, _bright, _open, _click, _wait, recognize_settlement_page
 from free_gacha import RunLogger, _click_ratio, safe_capture_client, classify_state
 from open_game import find_game_window
+from reward_flow import wait_for_returned_home
 
 WINE_CAP = 40
 
@@ -102,8 +103,11 @@ def return_arena_home(hwnd, image, logger):
     if not found:
         raise RuntimeError("arena home control unverified")
     _click(hwnd, image, (2157, 70), "arena_return_home", logger)
-    from reward_flow import _recognize_actionable_home
-    image, _ = _wait(hwnd, logger, "arena-home", _recognize_actionable_home)
+    ok, image, details = wait_for_returned_home(hwnd, logger=logger, label="arena-home", timeout=35)
+    if not ok:
+        if details["state"] == "network_timeout":
+            raise SettlementNetworkTimeout("arena-home")
+        raise RuntimeError("arena-home unverified; no input retry")
     return image
 
 

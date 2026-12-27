@@ -92,6 +92,7 @@ class MamonoPreparationTests(unittest.TestCase):
                     details = {**details, "balances": (0, 0, 0)}
                 return ok and label != fail, frame, details
             stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=wait))
+            stack.enter_context(patch.object(season, "wait_for_returned_home", side_effect=wait))
             stack.enter_context(patch("reward_flow.safe_capture_client", return_value=self.frames["mamono-loading"]))
             result = season.run_mamono_preparation_recheck(dry_run=dry_run, log_root=Path(directory))
         return result, keys
@@ -152,8 +153,10 @@ class MamonoPreparationTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(season, "_entries", return_value=self.entries[id(frame)]))
             self.assertEqual(season.recognize_season_navigation(frame)[0], "mamono_preparation")
-            stack.enter_context(patch.object(season, "wait_for_recognition", side_effect=[
-                (True, self.frames["mamono-menu-return"], {}), (True, self.frames["mamono-home-after"], {})]))
+            stack.enter_context(patch.object(season, "wait_for_recognition", return_value=(
+                True, self.frames["mamono-menu-return"], {})))
+            stack.enter_context(patch.object(season, "wait_for_returned_home", return_value=(
+                True, self.frames["mamono-home-after"], {})))
             click = stack.enter_context(patch.object(season, "click_ratio_logged"))
             self.assertTrue(season.return_from_season(123, frame, logger=None)[0])
             self.assertEqual(click.call_count, 2)
@@ -276,9 +279,10 @@ class MamonoPreparationTests(unittest.TestCase):
         for name in ("mamono-active-20261029", "mamono-period-unverified"):
             frame = self.frames[name]
             with self.subTest(name=name), patch.object(season, "_entries", return_value=self.entries[id(frame)]), \
-                    patch.object(season, "wait_for_recognition", side_effect=[
-                        (True, self.frames["mamono-menu-no-practice-20261127"], {}),
-                        (True, self.frames["mamono-home-after"], {})]), \
+                    patch.object(season, "wait_for_recognition", return_value=(
+                        True, self.frames["mamono-menu-no-practice-20261127"], {})), \
+                    patch.object(season, "wait_for_returned_home", return_value=(
+                        True, self.frames["mamono-home-after"], {})), \
                     patch.object(season, "click_ratio_logged") as click:
                 self.assertTrue(season.return_from_season(123, frame, logger=None)[0])
             self.assertEqual([call.kwargs["key"] for call in click.call_args_list],
