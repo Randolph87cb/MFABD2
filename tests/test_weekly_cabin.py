@@ -116,10 +116,27 @@ class CabinRecognitionTests(unittest.TestCase):
                     scores.append(1.0)
                 else:
                     scores[index] = 0.80
-                with patch("weekly_cabin._ocr_engine") as engine:
+                with (patch("weekly_cabin._ocr_engine") as engine,
+                      patch("weekly_cabin._crop_text", return_value=None) as crop):
                     engine.return_value.return_value = SimpleNamespace(boxes=boxes, txts=texts, scores=scores)
                     state, _ = weekly_cabin.recognize_cabin_page(image)
                 self.assertEqual(state, "unknown")
+                self.assertEqual(crop.called, not duplicate)
+
+    def test_missing_full_frame_count_is_read_from_isolated_field(self):
+        with Image.open(FIXTURES / "cabin-random-ready-2304x1296.png") as image:
+            rows = weekly_cabin._entries(image)
+            for count_text in (None, "5763附近", "5763"):
+                with self.subTest(count_text=count_text):
+                    full = [row for row in rows if row[2] != "5763"]
+                    if count_text is not None:
+                        x, y, _, _ = next(row for row in rows if row[2] == "5763")
+                        full.append((x, y, count_text, .80 if count_text == "5763" else .99))
+                    with patch("weekly_cabin._entries", return_value=full):
+                        state, details = weekly_cabin.recognize_cabin_page(image)
+                    self.assertEqual(state, "like_ready", details)
+                    self.assertEqual(details["count"], 5763)
+                    self.assertTrue(details["like_count_crop_reread"])
 
 
 class CabinWeekTests(unittest.TestCase):
@@ -204,8 +221,6 @@ class CabinFlowTests(unittest.TestCase):
 
             def wait(*args, **kwargs):
                 label = kwargs["label"]
-                if label == "cabin-home":
-                    return home, image, {}
                 if label.startswith("own-cabin-attempt-"):
                     state, details = "own_cabin", {}
                 elif label == "cabin-visit":
@@ -231,6 +246,7 @@ class CabinFlowTests(unittest.TestCase):
                  patch("weekly_cabin.prepare_actionable_home", return_value=(True, image, "home")), \
                  patch("weekly_cabin.cabin_entry_point", return_value=(198, 183)), \
                  patch("weekly_cabin.wait_for_recognition", side_effect=wait), \
+                 patch("weekly_cabin.wait_for_returned_home", return_value=(home, image, {})), \
                  patch("weekly_cabin.click_ratio_logged", side_effect=click), \
                  patch("weekly_cabin.time.sleep"):
                 if crash:

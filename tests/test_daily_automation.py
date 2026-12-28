@@ -2508,15 +2508,20 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         click_with_fixed_retry: MagicMock,
     ) -> None:
         image = Image.new("RGB", (2000, 1000))
-        safe_capture_client.side_effect = [image, image]
-        classify_state.side_effect = [("arena_lobby", {}), ("real_home", {})]
+        safe_capture_client.side_effect = [image, image, image]
+        classify_state.side_effect = [("arena_lobby", {}), ("arena_lobby", {}), ("real_home", {})]
         click_with_fixed_retry.return_value = (True, "real_home", image, "returned home")
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch("daily_automation.recognize_return_home_control",
+                    side_effect=[(False, {}), (True, {})]) as control,
+              patch("daily_automation.time.sleep")):
             ok, reason = ensure_home(timeout=5.0, log_root=Path(temporary))
 
         self.assertTrue(ok)
         self.assertEqual(reason, "returned to real_home")
+        self.assertEqual(control.call_count, 2)
+        click_with_fixed_retry.assert_called_once()
         self.assertEqual(click_with_fixed_retry.call_args.args[2], "arena_home")
         self.assertTrue(
             click_with_fixed_retry.call_args.kwargs["wait_on_unknown_transition"]
@@ -2587,12 +2592,15 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
             next_state = "arena_lobby" if key == "reward_overlay_dismiss" else "real_home"
             verify = kwargs["verify"]
             assert callable(verify)
+            if key == "reward_overlay_dismiss":
+                self.assertTrue(verify("arena_rank_change", current))
             accepted = verify(next_state, current)
             return accepted, next_state, current, f"{key} verified={accepted}"
 
         click_with_fixed_retry.side_effect = click_and_verify
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch("daily_automation.recognize_return_home_control", return_value=(True, {}))):
             ok, reason = ensure_home(timeout=5.0, log_root=Path(temporary))
 
         self.assertTrue(ok)
@@ -3062,9 +3070,12 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         _print: MagicMock,
     ) -> None:
         image = Image.new("RGB", (2000, 1000))
+        reward = {"reward_overlay_text": {"texts": {"header": ["赛季奖励"], "footer": ["点击画面即可返回"]}}}
         contexts = iter(
             (
                 ("arena_rank_change", {}, "unknown", {}),
+                ("arena_rank_change", {}, "unknown", {}),
+                ("reward_overlay", reward, "unknown", {}),
                 ("real_home", {}, "unknown", {}),
             )
         )
@@ -3076,13 +3087,15 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
             patch("daily_automation.mute_game_audio", return_value=True),
             patch("daily_automation.time.sleep"),
             patch("daily_automation.safe_capture_client", return_value=image),
+            patch("daily_automation.recognize_arena_rank_confirm", side_effect=[False, True]),
             patch(
                 "daily_automation.classify_daily_entry_context",
                 side_effect=lambda _image: next(contexts),
             ),
             patch(
                 "daily_automation.click_with_fixed_retry",
-                return_value=(True, "arena_lobby", image, "confirmed rank change"),
+                side_effect=[(True, "reward_overlay", image, "confirmed rank change"),
+                             (True, "real_home", image, "closed reward")],
             ) as click_with_fixed_retry,
         ):
             ok, reason = enter_game_logged(
@@ -3092,7 +3105,9 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertEqual(reason, "game is ready at state=real_home")
-        self.assertEqual(click_with_fixed_retry.call_args.args[2], "arena_rank_confirm")
+        self.assertEqual([call.args[2] for call in click_with_fixed_retry.call_args_list],
+                         ["arena_rank_confirm", "reward_overlay_dismiss"])
+        self.assertTrue(all(call.kwargs["attempts"] == 1 for call in click_with_fixed_retry.call_args_list))
 
     @patch("builtins.print")
     def test_enter_game_accepts_terms_before_continuing(

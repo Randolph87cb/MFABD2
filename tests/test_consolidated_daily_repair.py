@@ -44,9 +44,7 @@ class ScopedReceiptTests(unittest.TestCase):
                 with (patch.object(arena, "STATE_ROOT", root, create=True),
                       patch.object(arena, "game_day_key", return_value="2026-12-17"),
                       patch.object(arena, "find_game_window", return_value=1),
-                      patch.object(arena, "_enter"),
-                      patch.object(arena, "safe_capture_client"),
-                      patch.object(arena, "read_lobby", return_value={"wine": wine, "tokens": 100}),
+                      patch.object(arena, "_enter", return_value=(None, wine)),
                       patch.object(arena, "return_arena_home"),
                       patch("daily_arena.enter_battle_prep", return_value=(False, "test stops at preparation")) as prep):
                     ok, reason = arena.run_settlement_arena(dry_run=False, log_root=root / "log")

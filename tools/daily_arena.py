@@ -29,6 +29,7 @@ from free_gacha import (
 from game_text_recognition import (
     recognize_arena_auto_battle_labels,
     recognize_arena_cartridge_labels,
+    recognize_arena_season_reward,
     recognize_return_home_control,
 )
 from open_game import find_game_window
@@ -266,22 +267,20 @@ def enter_battle_prep(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
     state, details = classify_state(image)
     image_path = logger.save_image(image, f"step-001-before-{state}.png")
     logger.event(action="classify", state=state, details=details, screenshot=str(image_path))
-    if state == "reward_overlay":
-        ok, state, image, reason = click_with_fixed_retry(
-            hwnd,
-            image,
-            "reward_overlay_dismiss",
-            verify=lambda candidate, _image: candidate in {"arena_lobby", "arena_battle_prep"},
-            description="dismiss delayed arena season reward",
-            dry_run=dry_run,
-            logger=logger,
+    if state == "arena_rank_change" or (
+        state == "reward_overlay" and recognize_arena_season_reward(
+            image, overlay_text=details.get("reward_overlay_text", {})
         )
-        if not ok or dry_run:
-            result = "success" if ok else "error"
-            logger.event(action="stop", result=result, state=state, reason=reason)
-            if not ok:
-                logger.failure(reason)
-            return ok, reason
+    ):
+        if dry_run:
+            return True, "dry-run: delayed arena notice"
+        from settlement_arena import _balance
+        try:
+            image, _ = _balance(hwnd, logger, label="arena-lobby-before-prep")
+        except (ValueError, RuntimeError) as exc:
+            logger.failure(str(exc))
+            return False, str(exc)
+        state = "arena_lobby"
     if state == "arena_battle_prep":
         reason = "already in arena battle preparation"
         logger.event(action="stop", result="success", state=state, reason=reason)
@@ -736,7 +735,10 @@ def wait_and_close_repeat_result(
         sample += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
-        if battle_count > 1 and state not in ARENA_STABLE_EXIT_STATES | ARENA_POST_BATTLE_STATES:
+        season_reward = state == "reward_overlay" and recognize_arena_season_reward(
+            image, overlay_text=details.get("reward_overlay_text", {})
+        )
+        if battle_count > 1 and not season_reward and state not in ARENA_STABLE_EXIT_STATES | ARENA_POST_BATTLE_STATES:
             current = _battle_number(image, battle_count)
             if current > last_battle:
                 # Each confirmed new battle gets its own ordinary step deadline.
@@ -762,7 +764,9 @@ def wait_and_close_repeat_result(
             reason = f"manual arena exit reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
-        if state in ARENA_POST_BATTLE_STATES and not require_repeat:
+        if season_reward or state == "arena_rank_change" or (
+            state == "arena_victory_result" and not require_repeat
+        ):
             reason = f"arena post-battle handoff reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
@@ -776,10 +780,10 @@ def wait_and_close_repeat_result(
             hwnd,
             image,
             "arena_repeat_result_close",
-            verify=lambda candidate, _image: candidate in (
+            verify=lambda candidate, frame: candidate in (
                 ARENA_POST_BATTLE_STATES | {"arena_lobby"} if require_repeat
                 else ARENA_POST_BATTLE_STATES | ARENA_STABLE_EXIT_STATES
-            ),
+            ) or (candidate == "reward_overlay" and recognize_arena_season_reward(frame)),
             description="close repeated arena battle result",
             dry_run=dry_run,
             logger=logger,
@@ -833,8 +837,11 @@ def leave_arena_victory(
             reason = f"arena victory already left; reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
-        if state == "arena_rank_change":
-            reason = "arena victory already left; reached arena_rank_change"
+        season_reward = state == "reward_overlay" and recognize_arena_season_reward(
+            image, overlay_text=details.get("reward_overlay_text", {})
+        )
+        if state == "arena_rank_change" or season_reward:
+            reason = f"arena victory already left; reached {state}"
             logger.event(action="stop", result="success", state=state, reason=reason)
             return True, reason
         if state != "arena_victory_result":
@@ -857,7 +864,10 @@ def leave_arena_victory(
             hwnd,
             image,
             leave_key,
-            verify=lambda candidate, _image: candidate in ARENA_STABLE_EXIT_STATES | {"arena_rank_change"},
+            verify=lambda candidate, frame: (
+                candidate in ARENA_STABLE_EXIT_STATES | {"arena_rank_change"}
+                or (candidate == "reward_overlay" and recognize_arena_season_reward(frame))
+            ),
             description="leave arena victory result",
             dry_run=dry_run,
             logger=logger,

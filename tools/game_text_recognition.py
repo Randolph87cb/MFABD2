@@ -1614,3 +1614,17 @@ def recognize_reward_overlay_labels(
             "season_reward_alternative": ["赛季奖励", "奖励已发放至背包"],
         },
     }
+
+
+def recognize_arena_season_reward(
+    image: Image.Image, *, overlay_text: dict[str, Any] | None = None
+) -> bool:
+    """Require the season reward title and a complete hint in their own regions."""
+    if overlay_text is None:
+        _, overlay_text = recognize_reward_overlay_labels(image)
+    texts = overlay_text.get("texts", {})
+    return any("赛季奖励" in _normalize_text(text) for text in texts.get("header", ())) and any(
+        hint in _normalize_text(text)
+        for text in texts.get("footer", ())
+        for hint in ("点击画面即可返回", "奖励已发放至背包")
+    )

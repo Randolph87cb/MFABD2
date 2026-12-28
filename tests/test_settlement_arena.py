@@ -2,7 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -41,24 +41,29 @@ class ArenaTests(unittest.TestCase):
         states = {"home": ("real_home", {}), "loading": ("loading", {}),
                   "overlay": ("reward_overlay", {"reward_overlay_text": {"texts": texts}}),
                   "rank": ("arena_rank_change", {}),
-                  "lobby": ("arena_lobby", {}), "unknown": ("unknown", {})}
+                  "lobby": ("arena_lobby", {}), "lobby_low": ("arena_lobby", {}),
+                  "controls_hidden": ("arena_lobby", {}),
+                  "unknown": ("unknown", {})}
         rank_frame = Image.new("RGB", (2304, 1296))
 
-        def wait(hwnd, logger, label, recognize):
-            if label == "arena-challenge-hub":
-                return "hub", {}
+        def wait(hwnd, *, logger, label, recognize, timeout):
             for name in frames:
                 frame = rank_frame if name == "rank" else name
                 found, details = recognize(frame)
                 if found:
-                    return frame, details
+                    return True, frame, details
             raise RuntimeError("unverified")
 
         rank, reward = "arena_rank_confirm", "reward_overlay_dismiss"
-        for sequence, expected in ((["lobby"], []),
-                                   (["loading", "rank", "rank", "unknown", "lobby"], [rank]),
-                                   (["rank", "overlay", "lobby"], [rank, reward]),
-                                   (["overlay", "rank", "lobby"], [reward, rank]),
+        for sequence, expected in ((["lobby", "lobby"], []),
+                                   (["lobby_low", "lobby", "lobby"], []),
+                                   (["lobby", "lobby_low", "lobby"], []),
+                                   (["loading", "rank", "rank", "unknown", "lobby", "lobby"], [rank]),
+                                   (["rank", "overlay", "lobby", "lobby"], [rank, reward]),
+                                   (["overlay", "controls_hidden", "rank", "lobby", "lobby"], [reward, rank]),
+                                   (["overlay", "lobby", "rank", "lobby"], [reward, rank]),
+                                   (["lobby", "unknown", "lobby"], []),
+                                   (["controls_hidden", "controls_hidden"], []),
                                    (["rank", "rank"], [rank]), (["overlay", "unknown"], [reward]),
                                    (["unknown"], [])):
             frames = iter(sequence)
@@ -66,16 +71,40 @@ class ArenaTests(unittest.TestCase):
                     patch.object(a, "classify_state", side_effect=lambda frame: states["rank" if frame is rank_frame else frame]), \
                     patch.object(a, "_crop_text", return_value=True), \
                     patch.object(a, "_open", return_value=("settlement", {})), \
-                    patch.object(a, "_wait", side_effect=wait), patch.object(a, "_click") as click, \
+                    patch.object(a, "_wait", return_value=("hub", {})), patch.object(a, "_click") as click, \
+                    patch.object(a, "recognize_return_home_control", side_effect=lambda frame: (frame.startswith("lobby"), {})), \
+                    patch.object(a, "read_lobby", side_effect=lambda frame, **_: {
+                        "wine": 39 if frame == "lobby_low" else 40, "tokens": 100,
+                    }), \
+                    patch.object(a, "wait_for_recognition", side_effect=wait), \
                     patch.object(a, "_click_ratio") as dismiss:
-                if "lobby" in sequence:
-                    self.assertEqual(a._enter(1, None, False), "lobby")
+                if sequence[-2:] == ["lobby", "lobby"]:
+                    self.assertEqual(a._enter(1, MagicMock(), False), ("lobby", 40))
                 else:
                     with self.assertRaisesRegex(RuntimeError, "unverified"):
                         a._enter(1, None, False)
                 self.assertEqual([call.args[3] for call in click.call_args_list],
                                  ["arena_challenge_tab", "arena_challenge_entry"])
                 self.assertEqual([call.args[2] for call in dismiss.call_args_list], expected)
+
+    def test_arena_scene_without_visible_home_control_waits_for_ready_lobby(self):
+        with Image.open(FIXTURES / "settlement-arena-lobby-2304x1296.png") as source:
+            lobby = source.convert("RGB")
+        before = lobby.copy()
+        before.paste("black", (2120, 28, 2240, 150))
+        self.assertEqual(a.classify_state(before)[0], "arena_lobby")
+        self.assertFalse(a._arena_arrival(before)[0])
+        self.assertTrue(a._arena_arrival(lobby)[0])
+
+    def test_enter_routes_leftover_season_reward_to_stable_lobby_wait(self):
+        with (Image.open(FIXTURES / "arena-season-reward-overlay-2567x1446.png") as overlay,
+              patch.object(a, "safe_capture_client", return_value=overlay),
+              patch.object(a, "_balance", return_value=(overlay, 0)) as wait,
+              patch.object(a, "_open") as open_settlement):
+            logger = MagicMock()
+            self.assertEqual(a._enter(1, logger, False), (overlay, 0))
+        wait.assert_called_once_with(1, logger)
+        open_settlement.assert_not_called()
 
     def test_native_new_free_toggle_is_separate_from_auto_skip(self):
         readings = []
@@ -170,8 +199,7 @@ class ArenaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with patch.object(a, "find_game_window", return_value=1), \
-                    patch.object(a, "_enter", return_value=image), patch.object(a, "safe_capture_client", return_value=image), \
-                    patch.object(a, "read_lobby", return_value={"wine": 0, "tokens": 10}), \
+                     patch.object(a, "_enter", return_value=(image, 0)), \
                     patch.object(a, "return_arena_home", return_value=image) as home, patch.object(a, "_click") as click:
                 ok, reason = a.run_settlement_arena(dry_run=False, log_root=root / "empty")
                 self.assertTrue(ok);self.assertIn("used=0, remaining=0", reason);home.assert_called_once();click.assert_not_called()
@@ -182,9 +210,8 @@ class ArenaTests(unittest.TestCase):
         options = dict(free_only=False, count=1, cost=1, wine=46, multiplier=1,
                        free_point=(1565, 338), start_point=(1228, 976))
         with tempfile.TemporaryDirectory() as folder, \
-                patch.object(a, "find_game_window", return_value=1), patch.object(a, "_enter", return_value=image), \
+                patch.object(a, "find_game_window", return_value=1), patch.object(a, "_enter", return_value=(image, 46)), \
                 patch.object(a, "safe_capture_client", return_value=image), \
-                patch.object(a, "read_lobby", return_value={"wine": 46, "tokens": 10}), \
                 patch("daily_arena.enter_battle_prep", return_value=(True, "prepared")), \
                 patch("daily_arena.open_auto_battle", return_value=(True, "dialog")), \
                 patch.object(a, "read_dialog", return_value=options), patch.object(a, "_click") as click, \
@@ -210,7 +237,7 @@ class ArenaTests(unittest.TestCase):
             return image, details
 
         for failure in (None, "day", "unstable", "paid", "stalled", "result"):
-            balances = [52, 52, 2, 2, 0, 0] if failure != "stalled" else [52] * 4
+            remaining = [(image, 2), (image, 0)] if failure != "stalled" else [(image, 52)]
             dialogs = [options(52, 1), options(52, 1), options(52, 52), options(52, 52)] + [options(2, 2)] * 2
             if failure == "unstable":
                 dialogs[3] = options(52, 51)
@@ -219,16 +246,15 @@ class ArenaTests(unittest.TestCase):
             with (self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary,
                   patch.object(a, "game_day_key", side_effect=[1, 2 if failure == "day" else 1, 1]),
                   patch.object(a, "find_game_window", return_value=1),
-                  patch.object(a, "_enter", return_value=image),
+                  patch.object(a, "_enter", return_value=(image, 52)),
                   patch.object(a, "safe_capture_client", return_value=image),
-                  patch.object(a, "read_lobby", side_effect=[dict(wine=n, tokens=100) for n in balances]),
+                  patch.object(a, "_balance", side_effect=remaining),
                   patch.object(a, "read_dialog", side_effect=dialogs),
                   patch.object(a, "_wait", side_effect=wait),
                   patch("daily_arena.enter_battle_prep", return_value=(True, "prepared")),
                   patch("daily_arena.open_auto_battle", return_value=(True, "dialog")),
                   patch("daily_arena.wait_and_close_repeat_result", return_value=(failure != "result", "result")),
                   patch("daily_arena.leave_arena_victory", return_value=(True, "left")),
-                  patch("daily_arena.confirm_optional_rank_change", return_value=(True, "lobby")),
                   patch.object(a, "return_arena_home") as home, patch.object(a, "_click") as click):
                 ok, reason = a.run_settlement_arena(dry_run=False, log_root=Path(temporary))
                 self.assertEqual(ok, failure is None, reason)

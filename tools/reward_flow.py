@@ -306,31 +306,34 @@ def wait_for_recognition(
     last_image: Image.Image | None = None
     last_details: dict[str, Any] = {}
     sample = 0
-    while True:
+    while sample == 0 or time.monotonic() < limit:
         image = safe_capture_client(hwnd, logger=logger)
         last_image = image
         sample += 1
         found, details = recognize(image)
         last_details = details
         screenshot = logger.save_image(image, f"{label}-{sample:02d}.png")
+        now = time.monotonic()
         logger.event(
             action="wait_recognition",
             label=label,
             sample=sample,
-            found=found,
+            found=found and now < limit,
             details=details,
             screenshot=str(screenshot),
         )
+        if now >= limit:
+            break
         if found or details.get("state") == "network_timeout":
             return found, image, details
-        now = time.monotonic()
         if details.get("network_loading"):
             deadline = min(now + timeout, limit)
         if now >= deadline:
-            logger.event(action="wait_timeout", label=label, seconds=round(now - started),
-                         screenshot=str(screenshot))
-            return False, image, details
+            break
         time.sleep(poll.next_delay(remaining=deadline - now))
+    logger.event(action="wait_timeout", label=label, seconds=round(time.monotonic() - started),
+                 screenshot=str(screenshot))
+    return False, last_image, last_details
 
 
 def wait_for_returned_home(

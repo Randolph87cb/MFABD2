@@ -65,17 +65,50 @@ class SettlementRepairTests(unittest.TestCase):
         self.assertGreater(clock[0], 300)
         self.assertEqual(click.call_args.args[2], "arena_repeat_result_close")
 
-    def test_lobby_without_repeat_hands_off_to_live_balance_without_input(self):
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.object(arena, "find_game_window", return_value=123), \
-                patch.object(arena, "safe_capture_client", return_value=Image.new("RGB", (100, 60))), \
-                patch.object(arena, "classify_state", return_value=("arena_lobby", {})), \
-                patch.object(arena, "click_with_fixed_retry") as click:
-            ok, reason = arena.wait_and_close_repeat_result(
-                dry_run=False, log_root=Path(temporary), require_repeat=True)
-        self.assertTrue(ok, reason)
-        self.assertIn("arena_lobby", reason)
-        click.assert_not_called()
+    def test_lobby_or_rank_without_repeat_hands_off_without_input(self):
+        for state in ("arena_lobby", "arena_rank_change"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(arena, "find_game_window", return_value=123), \
+                    patch.object(arena, "safe_capture_client", return_value=Image.new("RGB", (100, 60))), \
+                    patch.object(arena, "classify_state", return_value=(state, {})), \
+                    patch.object(arena, "click_with_fixed_retry") as click:
+                ok, reason = arena.wait_and_close_repeat_result(
+                    dry_run=False, log_root=Path(temporary), require_repeat=True)
+            self.assertTrue(ok, reason)
+            self.assertIn(state, reason)
+            click.assert_not_called()
+
+    def test_repeat_and_victory_hand_off_only_verified_season_rewards(self):
+        with Image.open(FIXTURES / "arena-season-reward-overlay-2567x1446.png") as source:
+            overlay = source.convert("RGB")
+        with Image.open(FIXTURES / "business-management-reward-2567x1446.png") as source:
+            ordinary_reward = source.convert("RGB")
+        self.assertEqual(flow.classify_state(ordinary_reward)[0], "reward_overlay")
+        for operation, source, key, options in (
+            (arena.wait_and_close_repeat_result, "arena_repeat_battle_result",
+             "arena_repeat_result_close", {"require_repeat": True}),
+            (arena.leave_arena_victory, "arena_victory_result", "arena_victory_leave", {}),
+        ):
+            for already_left in (True, False):
+                with (self.subTest(source=source, already_left=already_left),
+                      tempfile.TemporaryDirectory() as temporary,
+                      patch.object(arena, "find_game_window", return_value=123),
+                      patch.object(arena, "safe_capture_client", return_value=overlay),
+                      patch.object(arena, "click_with_fixed_retry") as click):
+                    if not already_left:
+                        def close(hwnd, frame, point, *, verify, **kwargs):
+                            self.assertEqual(point, key)
+                            self.assertFalse(verify("reward_overlay", ordinary_reward))
+                            self.assertTrue(verify("reward_overlay", overlay))
+                            return True, "reward_overlay", overlay, "closed"
+
+                        click.side_effect = close
+                        with patch.object(arena, "classify_state", return_value=(source, {})):
+                            ok, reason = operation(dry_run=False, log_root=Path(temporary), **options)
+                    else:
+                        ok, reason = operation(dry_run=False, log_root=Path(temporary), **options)
+                    self.assertTrue(ok, reason)
+                    self.assertEqual(click.call_count, int(not already_left))
 
     def test_only_advancing_battles_extend_the_step_deadline(self):
         for progress, expected in (([1, 2, 3], True), ([1, 1, 1], False)):
@@ -104,6 +137,8 @@ class SettlementRepairTests(unittest.TestCase):
                         ("arena_repeat_battle_result", {}),
                         ("arena_victory_result", {"arena_victory_text": {"matches": {"summary": summary}}}),
                         ("arena_rank_change", {}), ("arena_lobby", {}), ("real_home", {})]), \
+                    patch.object(daily, "recognize_return_home_control", return_value=(True, {})), \
+                    patch.object(daily, "recognize_arena_rank_confirm", return_value=True), \
                     patch.object(daily, "click_with_fixed_retry") as click:
                 destinations = iter(["arena_victory_result", "arena_rank_change", "arena_lobby", "real_home"])
                 def close(hwnd, source, key, **kwargs):

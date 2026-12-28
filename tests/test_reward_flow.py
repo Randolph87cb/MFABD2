@@ -49,6 +49,28 @@ class RewardFlowTests(unittest.TestCase):
         classifier.start()
         self.addCleanup(classifier.stop)
 
+    def test_wait_cannot_accept_a_loading_destination_after_hard_limit(self):
+        frame = _reward_page()
+        clock = [0.0]
+
+        def recognize(image):
+            if clock[0] == 0:
+                clock[0] = 599.0
+                return False, {"network_loading": True}
+            clock[0] = 601.0
+            return True, {"state": "arena_lobby"}
+
+        with (patch("reward_flow.safe_capture_client", return_value=frame),
+              patch("reward_flow.time.monotonic", side_effect=lambda: clock[0]),
+              patch("reward_flow.time.sleep"), tempfile.TemporaryDirectory() as directory):
+            logger = RunLogger(Path(directory))
+            found, _, _ = wait_for_recognition(123, logger=logger, label="ordinary-loading",
+                                               recognize=recognize, timeout=35)
+            events = [json.loads(line) for line in logger.events_path.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(found)
+        self.assertFalse(any(event.get("found") for event in events))
+        self.assertEqual(events[-1]["action"], "wait_timeout")
+
     @patch("reward_flow.recognize_home_labels", return_value=(True, {"available": True}))
     @patch("reward_flow.safe_capture_client", return_value=Image.new("RGB", (1280, 720)))
     @patch("reward_flow.click_client")

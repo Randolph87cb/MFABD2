@@ -14,11 +14,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from chapter_collection import _entries
+from chapter_collection import _crop_text, _entries, _one
 from free_gacha import RunLogger
-from game_text_recognition import _ocr_engine, recognize_home_labels
+from game_text_recognition import _ocr_engine
 from open_game import find_game_window
-from reward_flow import _recognize_actionable_home, click_ratio_logged, navigate_from_home, prepare_actionable_home, wait_for_recognition
+from reward_flow import (click_ratio_logged, navigate_from_home, prepare_actionable_home,
+                         wait_for_recognition, wait_for_returned_home)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,8 @@ THIRD_STATE_ROOT = PROJECT_ROOT / "state" / "weekly_cabin_third"
 FOURTH_STATE_ROOT = PROJECT_ROOT / "state" / "weekly_cabin_fourth"
 GAME_TIMEZONE = timezone(timedelta(hours=8))
 LIKE_BOX = (2077, 112, 2130, 162)
+LIKE_COUNT_BOX = (2030, 165, 2170, 215)
+LIKE_COUNT_PATTERN = r"0|[1-9]\d{0,8}"
 
 
 def game_week_key(now: datetime | None = None) -> str:
@@ -56,16 +59,8 @@ def recognize_cabin_page(image: Image.Image, *, navigation_only=False) -> tuple[
     if image.size != (2304, 1296):
         return "unknown", {"error": "unverified client size"}
     try:
-        result = _ocr_engine()(np.asarray(image.convert("RGB")))
-        entries = []
-        for box, text, score in zip(
-            result.boxes if result.boxes is not None else (),
-            result.txts if result.txts is not None else (),
-            result.scores if result.scores is not None else (),
-        ):
-            if float(score) >= 0.95:
-                entries.append((float(np.mean(box[:, 0])), float(np.mean(box[:, 1])),
-                                "".join(str(text).split())))
+        rows = _entries(image, engine=_ocr_engine())
+        entries = [(x, y, text) for x, y, text, score in rows if score >= .95]
     except Exception as exc:
         return "unknown", {"error": repr(exc)}
 
@@ -102,11 +97,20 @@ def recognize_cabin_page(image: Image.Image, *, navigation_only=False) -> tuple[
     if navigation_only:
         return "visit_random", details
     identity = find(r"[^\s]{1,32}", (1000, 1175, 1310, 1220))
-    counter = find(r"0|[1-9]\d{0,8}", (2030, 165, 2170, 215))
+    left, top, right, bottom = LIKE_COUNT_BOX
+    count_rows = [row for row in rows if left <= row[0] <= right and top <= row[1] <= bottom]
+    counter = _one(count_rows, LIKE_COUNT_PATTERN, LIKE_COUNT_BOX)
+    details["like_count_texts"] = [(text, score) for _, _, text, score in count_rows]
+    if not counter and len(count_rows) <= 1:
+        details["like_count_crop_reread"] = True
+        try:
+            counter = _crop_text(image, LIKE_COUNT_BOX, LIKE_COUNT_PATTERN)
+        except Exception as exc:
+            details["like_count_crop_error"] = repr(exc)
     if not (identity and counter):
         return "unknown", {**details, "error": "unverified cabin identity or like count",
                            "identity_missing": identity is None, "count_verified": counter is not None}
-    details.update(identity=identity[2], count=int(counter[2]))
+    details.update(identity=identity[2], count=int(counter.group()))
     icon = np.asarray(image.convert("RGB").crop(LIKE_BOX)).astype(int)
     with Image.open(Path(__file__).parent / "assets" / "cabin-like.png") as template:
         expected = np.min(np.asarray(template.convert("RGB")), axis=2) > 210
@@ -161,8 +165,7 @@ def return_from_cabin(hwnd, image, *, logger):
         return False, "小屋返回控件未确认；未输入"
     logger.event(action="cabin_navigation_recovery", state=state, details=details)
     click_ratio_logged(hwnd, image, (208 / 2304, 60 / 1296), key="cabin_return_home", logger=logger)
-    ok, _, _ = wait_for_recognition(hwnd, logger=logger, recognize=_recognize_actionable_home,
-                                    label="cabin-recovery-home", timeout=45)
+    ok, _, _ = wait_for_returned_home(hwnd, logger=logger, label="cabin-recovery-home", timeout=45)
     return ok, "returned to real_home" if ok else "小屋返回主页未确认；停止输入"
 
 
@@ -325,8 +328,7 @@ def run_weekly_cabin(*, dry_run: bool, log_root: Path,
         if not ok:
             return stop("点赞后未确认同一小屋蓝色按钮与精确计数；禁止重试")
     click_ratio_logged(hwnd, image, (208 / 2304, 60 / 1296), key="cabin_return_home", logger=logger)
-    ok, _image, _details = wait_for_recognition(hwnd, logger=logger, recognize=recognize_home_labels,
-                                               label="cabin-home", timeout=45.0)
+    ok, _image, _details = wait_for_returned_home(hwnd, logger=logger, label="cabin-home", timeout=45.0)
     if not ok:
         return stop("小屋点赞后未确认返回主页")
     if liked:

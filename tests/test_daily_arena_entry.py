@@ -444,7 +444,9 @@ class BattlefieldRestaurantRouteTests(unittest.TestCase):
         )
 
     @patch("daily_arena.click_with_fixed_retry")
-    @patch("daily_arena.classify_state", return_value=("reward_overlay", {}))
+    @patch("daily_arena.classify_state", return_value=("reward_overlay", {
+        "reward_overlay_text": {"texts": {"header": ["赛季奖励"], "footer": ["奖励已发放至背包"]}}
+    }))
     @patch("daily_arena.safe_capture_client")
     @patch("daily_arena.find_game_window", return_value=123)
     def test_battle_prep_dismisses_delayed_season_reward_overlay(
@@ -458,19 +460,18 @@ class BattlefieldRestaurantRouteTests(unittest.TestCase):
         lobby_image = Image.new("RGB", (2000, 1000))
         prep_image = Image.new("RGB", (2000, 1000))
         capture_client.return_value = reward_image
-        click_with_retry.side_effect = [
-            (True, "arena_lobby", lobby_image, "dismissed season reward"),
-            (True, "arena_battle_prep", prep_image, "entered battle prep"),
-        ]
+        click_with_retry.return_value = (True, "arena_battle_prep", prep_image, "entered battle prep")
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch("settlement_arena._balance", return_value=(lobby_image, 40)) as lobby):
             ok, reason = enter_battle_prep(dry_run=False, log_root=Path(temporary))
 
         self.assertTrue(ok)
         self.assertEqual(reason, "entered battle prep")
+        lobby.assert_called_once()
         self.assertEqual(
             [call.args[2] for call in click_with_retry.call_args_list],
-            ["reward_overlay_dismiss", "arena_pool"],
+            ["arena_pool"],
         )
 
     def test_full_arena_delegates_to_journaled_settlement_runner(self):
@@ -632,12 +633,14 @@ class ArenaManualExitTests(unittest.TestCase):
             "confirmed leftover rank change",
         )
 
-        with tempfile.TemporaryDirectory() as temporary:
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch("daily_automation.recognize_arena_rank_confirm", return_value=True)):
             ok, reason = ensure_home(timeout=5.0, log_root=Path(temporary))
 
         self.assertTrue(ok)
         self.assertEqual(reason, "returned to real_home")
         self.assertEqual(click_with_retry.call_args.args[2], "arena_rank_confirm")
+        self.assertEqual(click_with_retry.call_args.kwargs["attempts"], 1)
 
     @patch("daily_arena.click_with_fixed_retry")
     @patch("daily_arena.classify_state", return_value=("arena_lobby", {}))

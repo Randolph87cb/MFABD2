@@ -10,8 +10,9 @@ from PIL import Image, ImageOps
 from chapter_collection import _entries, _one, _crop_text, game_day_key
 from daily_settlement import SettlementNetworkTimeout, _bright, _open, _click, _wait, recognize_settlement_page
 from free_gacha import RunLogger, _click_ratio, safe_capture_client, classify_state
+from game_text_recognition import recognize_arena_season_reward, recognize_return_home_control
 from open_game import find_game_window
-from reward_flow import wait_for_returned_home
+from reward_flow import wait_for_recognition, wait_for_returned_home
 
 WINE_CAP = 40
 
@@ -86,8 +87,10 @@ def read_dialog(image):
                 multiplier=1, free_point=on or off, start_point=start, max_point=maximum)
 
 
-def read_lobby(image):
-    if classify_state(image)[0] != "arena_lobby":
+def read_lobby(image, *, state=None):
+    if state is None:
+        state, _ = classify_state(image)
+    if state != "arena_lobby":
         raise ValueError("arena lobby unverified")
     wine = _crop_text(image, (985, 42, 1077, 95), rf"(0|[1-9]\d?)/{WINE_CAP}")
     tokens = _crop_text(image, (1245, 42, 1370, 95), r"0|[1-9]\d{0,2}(?:,\d{3})*")
@@ -97,8 +100,8 @@ def read_lobby(image):
 
 
 def return_arena_home(hwnd, image, logger):
-    read_lobby(image)
-    from game_text_recognition import recognize_return_home_control
+    if classify_state(image)[0] != "arena_lobby":
+        raise ValueError("arena lobby unverified")
     found, _ = recognize_return_home_control(image)
     if not found:
         raise RuntimeError("arena home control unverified")
@@ -146,61 +149,62 @@ def leave_arena_setup(hwnd, image, state, logger):
     return image
 
 
+def recognize_arena_rank_confirm(frame):
+    # The caller already established rank context. Isolate the current button
+    # so partial or merged text cannot authorize an acknowledgement.
+    width, height = frame.size
+    box = (round(.46 * width), round(.915 * height),
+           round(.54 * width), round(.952 * height))
+    return bool(_crop_text(frame, box, "确认"))
+
+
 def _arena_arrival(frame, *, dismissed=()):
     state, evidence = classify_state(frame)
     details = {"state": state}
     if state in dismissed:
         return False, details
     if state == "arena_rank_change":
-        # The rank text establishes page identity. Isolate the current button
-        # so partial or merged text cannot authorize an acknowledgement.
-        width, height = frame.size
-        box = (round(.46 * width), round(.915 * height),
-               round(.54 * width), round(.952 * height))
-        details["confirm_verified"] = bool(_crop_text(frame, box, "确认"))
+        details["confirm_verified"] = recognize_arena_rank_confirm(frame)
         return details["confirm_verified"], details
+    if state == "arena_lobby":
+        ready, details["home_control"] = recognize_return_home_control(frame)
+        return ready, details
     if state != "reward_overlay":
-        return state == "arena_lobby", details
+        details["network_loading"] = state in {"loading", "restaurant_loading"}
+        return False, details
 
     # The shared overlay classifier also accepts a return hint alone. Only
     # dismiss a season result with complete labels in both of its text regions.
-    texts = evidence.get("reward_overlay_text", {}).get("texts", {})
-    details["reward_texts"] = texts
-    title = any("赛季奖励" in "".join(text.split()) for text in texts.get("header", ()))
-    footer = any(hint in "".join(text.split()) for text in texts.get("footer", ())
-                 for hint in ("点击画面即可返回", "奖励已发放至背包"))
-    return title and footer, details
+    overlay_text = evidence.get("reward_overlay_text", {})
+    details["reward_texts"] = overlay_text.get("texts", {})
+    return recognize_arena_season_reward(frame, overlay_text=overlay_text), details
 
 
 def _enter(hwnd, logger, dry_run):
     image = safe_capture_client(hwnd, logger=logger)
-    state = classify_state(image)[0]
-    if state == "arena_lobby":
-        return image
+    state, evidence = classify_state(image)
+    season_reward = state == "reward_overlay" and recognize_arena_season_reward(
+        image, overlay_text=evidence.get("reward_overlay_text", {})
+    )
+    if state in {"arena_lobby", "arena_rank_change"} or season_reward:
+        return None if dry_run else _balance(hwnd, logger)
     if state in {"arena_auto_battle_dialog", "arena_battle_prep"}:
-        return image if dry_run else leave_arena_setup(hwnd, image, state, logger)
-    if not dry_run and state in {"arena_repeat_battle_result", "arena_victory_result", "arena_rank_change"}:
+        if dry_run:
+            return None
+        leave_arena_setup(hwnd, image, state, logger)
+        return _balance(hwnd, logger)
+    if not dry_run and state in {"arena_repeat_battle_result", "arena_victory_result"}:
         from daily_automation import ensure_home
         ok, reason = ensure_home(timeout=120, log_root=logger.root / "recover")
         if not ok:
             raise RuntimeError(reason)
     image, _ = _open(hwnd, logger, dry_run)
     if dry_run:
-        return image
+        return None
     _click(hwnd, image, (209, 301), "arena_challenge_tab", logger)
     image, _ = _wait(hwnd, logger, "arena-challenge-hub", recognize_challenge_row)
     _click(hwnd, image, (2050, 186), "arena_challenge_entry", logger)
-    dismissed = set()
-    label = "arena-lobby"
-    buttons = {"arena_rank_change": "arena_rank_confirm", "reward_overlay": "reward_overlay_dismiss"}
-    while True:
-        image, details = _wait(hwnd, logger, label, lambda frame: _arena_arrival(frame, dismissed=dismissed))
-        state = details["state"]
-        if state == "arena_lobby":
-            return image
-        _click_ratio(hwnd, image, buttons[state], dry_run=False, logger=logger)
-        dismissed.add(state)
-        label = f"arena-lobby-after-{state}"
+    return _balance(hwnd, logger)
 
 
 def recognize_challenge_row(image):
@@ -211,8 +215,7 @@ def recognize_challenge_row(image):
 
 
 def _free_batch(hwnd, logger, log_root, day, wine):
-    from daily_arena import (enter_battle_prep, open_auto_battle, wait_and_close_repeat_result,
-                             leave_arena_victory, confirm_optional_rank_change)
+    from daily_arena import enter_battle_prep, open_auto_battle, wait_and_close_repeat_result, leave_arena_victory
 
     def run(operation, name, **kwargs):
         ok, reason = operation(dry_run=False, log_root=log_root / name, **kwargs)
@@ -258,19 +261,47 @@ def _free_batch(hwnd, logger, log_root, day, wine):
     _click(hwnd, image, second["start_point"], "arena_free_battle", logger)
     run(wait_and_close_repeat_result, "result", require_repeat=True, battle_count=second["count"])
     run(leave_arena_victory, "leave")
-    run(confirm_optional_rank_change, "rank")
     return second["count"] * second["cost"]
 
 
-def _balance(hwnd, image, logger):
-    first = read_lobby(image)
-    image = safe_capture_client(hwnd, logger=logger)
-    second = read_lobby(image)
-    if first["wine"] != second["wine"]:
-        raise RuntimeError("arena lobby balance changed")
-    logger.event(action="arena_balance", **second,
-                 screenshot=str(logger.save_image(image, f"arena-balance-{second['wine']}.png")))
-    return image, second["wine"]
+def _balance(hwnd, logger, *, label="arena-lobby", timeout=35):
+    buttons = {"arena_rank_change": "arena_rank_confirm", "reward_overlay": "reward_overlay_dismiss"}
+    dismissed = set()
+    previous_wine = None
+
+    def stable_lobby(frame):
+        nonlocal previous_wine
+        found, details = _arena_arrival(frame, dismissed=dismissed)
+        state = details["state"]
+        if not found or state != "arena_lobby":
+            previous_wine = None
+            return found, details
+        try:
+            balance = read_lobby(frame, state=state)
+        except ValueError as exc:
+            previous_wine = None
+            return False, {**details, "error": str(exc)}
+        stable = balance["wine"] == previous_wine
+        previous_wine = balance["wine"]
+        return stable, {**details, **balance, "stable": stable}
+
+    while True:
+        ok, image, details = wait_for_recognition(
+            hwnd, logger=logger, label=label, recognize=stable_lobby, timeout=timeout
+        )
+        state = details["state"]
+        if not ok:
+            if state == "network_timeout":
+                raise SettlementNetworkTimeout(label)
+            raise RuntimeError(f"{label} unverified; last state={state}; no input retry")
+        if state == "arena_lobby":
+            wine = details["wine"]
+            logger.event(action="arena_balance", wine=wine, tokens=details["tokens"],
+                         screenshot=str(logger.save_image(image, f"arena-balance-{wine}.png")))
+            return image, wine
+        _click_ratio(hwnd, image, buttons[state], dry_run=False, logger=logger)
+        dismissed.add(state)
+        label = f"{label}-after-{state}"
 
 
 def run_settlement_arena(*, dry_run, log_root):
@@ -281,14 +312,14 @@ def run_settlement_arena(*, dry_run, log_root):
         hwnd = find_game_window()
         if not hwnd:
             raise RuntimeError("game window not found")
-        image = _enter(hwnd, logger, dry_run)
+        lobby = _enter(hwnd, logger, dry_run)
         if dry_run:
             return True, "dry-run challenge hub/free arena; no input"
-        image, wine = _balance(hwnd, image, logger)
+        image, wine = lobby
         consumed = 0
         while wine:
             cost = _free_batch(hwnd, logger, log_root / f"batch-{wine}", day, wine)
-            image, remaining = _balance(hwnd, safe_capture_client(hwnd, logger=logger), logger)
+            image, remaining = _balance(hwnd, logger, label=f"arena-lobby-after-batch-{wine}", timeout=120)
             if remaining >= wine:
                 raise RuntimeError(f"arena free wine did not decrease: {wine} -> {remaining}")
             consumed += wine - remaining

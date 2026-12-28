@@ -122,8 +122,15 @@ class NavigationTransitionTests(unittest.TestCase):
 
     def test_network_loading_extends_wait_without_input(self):
         image = Image.new("RGB", (100, 60))
-        with patch.object(flow, "safe_capture_client", return_value=image), \
-                patch.object(flow.time, "monotonic", side_effect=[0, 100]), \
+        clock = [0.0]
+        timestamps = iter((100.0, 100.5))
+
+        def capture(*args, **kwargs):
+            clock[0] = next(timestamps)
+            return image
+
+        with patch.object(flow, "safe_capture_client", side_effect=capture), \
+                patch.object(flow.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(flow.time, "sleep"), patch.object(flow, "click_ratio_logged") as click:
             ok, _, _ = flow.wait_for_recognition(
                 123, logger=MagicMock(), label="network", timeout=1,
@@ -165,7 +172,7 @@ class CabinIdentityRecoveryTests(unittest.TestCase):
             with self.subTest(state=state, home=home), \
                     patch.object(cabin, "recognize_cabin_navigation", return_value=(state, {})), \
                     patch.object(cabin, "click_ratio_logged") as click, \
-                    patch.object(cabin, "wait_for_recognition", return_value=(home, image, {})):
+                    patch.object(cabin, "wait_for_returned_home", return_value=(home, image, {})):
                 ok, _ = cabin.return_from_cabin(123, image, logger=MagicMock())
             self.assertEqual(ok, home)
             self.assertEqual(click.call_count, int(state != "unknown"))

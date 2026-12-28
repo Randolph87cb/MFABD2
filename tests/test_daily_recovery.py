@@ -98,8 +98,8 @@ class DailyRecoveryTests(unittest.TestCase):
             self.run_offline(root, execute)
             self.assertEqual(completion_report(root)["receipt_blocked"], ["season_activity"])
 
-    def test_resume_keeps_original_intimacy_failure_and_rechecks_rewards(self):
-        reason = self.INTIMACY_BLOCK
+    def test_resume_keeps_combined_claim_failure_and_rechecks_rewards(self):
+        reason = f"restaurant unreadable；{self.INTIMACY_BLOCK}"
 
         def first_pass(phase, **kwargs):
             if phase == "daily_claims":
@@ -135,7 +135,7 @@ class DailyRecoveryTests(unittest.TestCase):
                         self.assertEqual(receipt.read_text(encoding="utf-8"), original)
 
     def test_resume_allows_other_claim_failures_and_verified_receipts(self):
-        for reason, verified in ((f"restaurant unreadable；{self.INTIMACY_BLOCK}", False),
+        for reason, verified in (("restaurant unreadable", False),
                                  (self.INTIMACY_BLOCK, True)):
             with self.subTest(verified=verified), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)

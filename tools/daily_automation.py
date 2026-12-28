@@ -41,6 +41,7 @@ from free_gacha import (  # noqa: E402
     safe_capture_client,
 )
 from game_text_recognition import (  # noqa: E402
+    recognize_arena_season_reward,
     recognize_entry_status,
     recognize_return_home_control,
     recognize_skin_draw_navigation,
@@ -56,7 +57,7 @@ from quick_hunt import (  # noqa: E402
 )
 from win32_windowpos_click import click_client  # noqa: E402
 from daily_arena import run_daily_arena  # noqa: E402
-from settlement_arena import leave_arena_setup, return_arena_home  # noqa: E402
+from settlement_arena import leave_arena_setup, recognize_arena_rank_confirm, return_arena_home  # noqa: E402
 from daily_settlement import (run_settlement_business as run_business_management,
                               recognize_settlement_page, return_from_settlement)  # noqa: E402
 from settlement_hunt import run_settlement_hunts  # noqa: E402
@@ -719,6 +720,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     google_sign_in_clicked = False
     google_account_clicked = False
     iap_error_acknowledged = False
+    arena_notices_dismissed = set()
     poll = AdaptivePoll()
     while time.monotonic() < min(last_progress_at + timeout, wait_limit):
         if not audio_muted and time.monotonic() >= next_mute_attempt:
@@ -860,6 +862,52 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         else:
             unknown_entry_frames = 0
 
+        arena_notice = state == "arena_rank_change" or (
+            state == "reward_overlay" and "arena_rank_change" in arena_notices_dismissed
+            and recognize_arena_season_reward(image, overlay_text=details.get("reward_overlay_text", {}))
+        )
+        if arena_notice:
+            if state in arena_notices_dismissed or (
+                state == "arena_rank_change" and not recognize_arena_rank_confirm(image)
+            ):
+                logger.event(action="wait_arena_notice", state=state, screenshot=str(path))
+                remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+                time.sleep(poll.next_delay(remaining=remaining))
+                continue
+            accepted = {"arena_lobby", "plaza", "real_home", "loading"}
+            key = "arena_rank_confirm" if state == "arena_rank_change" else "reward_overlay_dismiss"
+            arena_notices_dismissed.add(state)
+            ok, next_state, _next_image, reason = click_with_fixed_retry(
+                hwnd,
+                image,
+                key,
+                verify=lambda candidate, frame: (
+                    candidate in accepted
+                    or (state == "reward_overlay" and candidate == "arena_rank_change")
+                    or (state == "arena_rank_change" and candidate == "reward_overlay"
+                        and recognize_arena_season_reward(frame))
+                ),
+                description="confirm leftover arena notice during game entry",
+                dry_run=False,
+                logger=logger,
+                attempts=1,
+                wait_on_unknown_transition=True,
+            )
+            if not ok:
+                logger.failure(reason)
+                return False, reason
+            touch_screen_seen = True
+            last_progress_at = time.monotonic()
+            poll.reset()
+            logger.event(
+                action="progress",
+                reason="verified_arena_notice",
+                state=next_state,
+                click=key,
+                stall_timeout=timeout,
+            )
+            continue
+
         if can_finish_entry_phase(
             state,
             requires_entry_screen=requires_entry_screen,
@@ -936,32 +984,6 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         if state == "loading":
             last_progress_at = time.monotonic()
             time.sleep(poll.next_delay())
-            continue
-        if state == "arena_rank_change":
-            accepted = {"arena_lobby", "plaza", "real_home", "loading"}
-            ok, next_state, _next_image, reason = click_with_fixed_retry(
-                hwnd,
-                image,
-                "arena_rank_confirm",
-                verify=lambda candidate, _image: candidate in accepted,
-                description="confirm leftover arena rank change during game entry",
-                dry_run=False,
-                logger=logger,
-                wait_on_unknown_transition=True,
-            )
-            if not ok:
-                logger.failure(reason)
-                return False, reason
-            touch_screen_seen = True
-            last_progress_at = time.monotonic()
-            poll.reset()
-            logger.event(
-                action="progress",
-                reason="verified_rank_change_confirmation",
-                state=next_state,
-                click="arena_rank_confirm",
-                stall_timeout=timeout,
-            )
             continue
         if entry_state == "startup_promotion":
             promotion_clicks += 1
@@ -1100,6 +1122,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     loading_transition_pending = False
     acknowledgement_deadline = None
     overlay_dismissals = 0
+    arena_notices_dismissed = set()
     step = 0
     poll = AdaptivePoll()
     while time.monotonic() < min(last_progress_at + timeout, wait_limit):
@@ -1251,6 +1274,17 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             continue
         loading_transition_pending = False
 
+        arena_notice = state == "arena_rank_change" or (
+            state == "reward_overlay"
+            and recognize_arena_season_reward(image, overlay_text=details.get("reward_overlay_text", {}))
+        )
+        if arena_notice and (state in arena_notices_dismissed
+                             or (state == "arena_rank_change" and not recognize_arena_rank_confirm(image))):
+            logger.event(action="wait_arena_notice", state=state, screenshot=str(path))
+            remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+            time.sleep(poll.next_delay(remaining=remaining))
+            continue
+
         if state == "startup_promotion":
             key = "startup_promotion"
             description = "advance startup promotion before returning home"
@@ -1260,6 +1294,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             description = "dismiss reward overlay before returning home"
             expected = {
                 "arena_lobby",
+                "arena_rank_change",
                 "business_management_dialog",
                 "restaurant_regular_customer_notes",
                 "quick_hunt_map",
@@ -1320,6 +1355,12 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 return False, str(exc)
             return True, "returned to real_home"
         elif state == "arena_lobby":
+            found, control = recognize_return_home_control(image)
+            if not found:
+                logger.event(action="wait_arena_lobby_controls", details=control, screenshot=str(path))
+                remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+                time.sleep(poll.next_delay(remaining=remaining))
+                continue
             key = "arena_home"
             description = "return home from arena lobby"
             expected = {"real_home", "home_overlay", "blocking_ad_overlay", "loading"}
@@ -1365,9 +1406,16 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 next_state in expected or next_state == "real_home"
                 or recognize_settlement_page(frame)[0] in {"daily", "challenge"}
             )
+        elif state in {"arena_repeat_battle_result", "arena_victory_result", "arena_rank_change"}:
+            verify = lambda next_state, frame: (
+                next_state in expected
+                or (next_state == "reward_overlay" and recognize_arena_season_reward(frame))
+            )
         else:
             verify = lambda next_state, _image, accepted=expected: next_state in accepted
 
+        if arena_notice:
+            arena_notices_dismissed.add(state)
         ok, next_state, _next_image, reason = click_with_fixed_retry(
             hwnd,
             image,
@@ -1377,7 +1425,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             dry_run=False,
             logger=logger,
             verify_timeout=timeout if state == "plaza" else 20.0,
-            attempts=1 if state in {"plaza", "startup_promotion"} else 2,
+            attempts=1 if arena_notice or state in {"plaza", "startup_promotion"} else 2,
             wait_on_unknown_transition=True,
         )
         if not ok:
@@ -1813,14 +1861,15 @@ def run_daily(
     claims_error = str(claims.get("error") or "")
     intimacy_blocker = f'{MASTER_STAGE_NAMES["daily_intimacy"]}执行失败：{ReceiptBlocked.prefix}'
     if (not force and force_phase is None and claims["status"] == "failed"
-            and claims.get("repairable") is False and claims_error.startswith(intimacy_blocker)):
+            and claims.get("repairable") is False
+            and any(error.startswith(intimacy_blocker) for error in claims_error.split("；"))):
         try:
             receipt_completed = has_completed_intimacy_receipt(run_date)
         except ReceiptBlocked:
             receipt_completed = False
         if not receipt_completed:
-            # Intimacy runs last. A leading intimacy error leaves no earlier
-            # claim failure to retry. Keep it even if its receipt file is missing.
+            # Keep the original record for the entire phase while its
+            # intimacy receipt is unresolved, including any earlier errors.
             failures["daily_claims"] = claims_error
             master.event("daily_claims", "deferred", "保留原失败，等待原始谈心凭据核账",
                          technical_reason=claims_error)
