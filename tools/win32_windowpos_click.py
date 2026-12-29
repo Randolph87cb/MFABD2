@@ -37,6 +37,7 @@ MK_LBUTTON = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 SW_RESTORE = 9
+MONITOR_DEFAULTTONEAREST = 2
 
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
@@ -54,6 +55,26 @@ class RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetClipCursor.argtypes = [ctypes.POINTER(RECT)]
+user32.GetClipCursor.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+
+
+class ForegroundClickRefused(RuntimeError):
+    """Focus or hit-testing rejected the click before any button input."""
 
 
 EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -161,40 +182,72 @@ def click_client(hwnd: int, x: int, y: int, *, restore: bool = True, delay: floa
 def click_client_foreground(hwnd: int, x: int, y: int, *, delay: float = 0.15) -> None:
     """Click with real input after verifying the game owns the cursor target.
 
-    Keep the cursor still and move/restore the window, as for message clicks.
+    Use the control's screen position and translate the window only if the
+    point is outside the monitor work area. Restore the cursor and window.
     A fresh screenshot and source-page check are the caller's responsibility.
     """
     width, height = get_client_size(hwnd)
     if not (0 <= x < width and 0 <= y < height):
         raise ValueError(f"client coordinate out of range: ({x}, {y}) not in {width}x{height}")
     original = RECT()
-    origin = POINT(0, 0)
+    actual = POINT(x, y)
     cursor = POINT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(original)):
         raise ctypes.WinError()
-    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+    if not user32.ClientToScreen(hwnd, ctypes.byref(actual)):
         raise ctypes.WinError()
     if not user32.GetCursorPos(ctypes.byref(cursor)):
         raise ctypes.WinError()
-    _set_window_origin(hwnd, cursor.x - x - (origin.x - original.left),
-                       cursor.y - y - (origin.y - original.top))
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise ctypes.WinError()
+    work = info.rcWork
+    # Off-screen controls (including oversized clients) can always be brought
+    # to the interior of the work area without resizing the game.
+    screen_x, screen_y = actual.x, actual.y
+    if not (work.left <= screen_x < work.right and work.top <= screen_y < work.bottom):
+        screen_x, screen_y = (work.left + work.right) // 2, (work.top + work.bottom) // 2
+    dx, dy = screen_x - actual.x, screen_y - actual.y
+
+    moved_window = False
+    moved_cursor = False
     button_down = False
     try:
+        if dx or dy:
+            _set_window_origin(hwnd, original.left + dx, original.top + dy)
+            moved_window = True
         user32.SetForegroundWindow(hwnd)
         time.sleep(delay)
         actual = POINT(x, y)
         if not user32.ClientToScreen(hwnd, ctypes.byref(actual)):
             raise ctypes.WinError()
-        if (actual.x, actual.y) != (cursor.x, cursor.y):
-            raise RuntimeError("foreground click target did not align with cursor")
+        if (actual.x, actual.y) != (screen_x, screen_y):
+            raise RuntimeError("foreground click target moved on screen")
         current_cursor = POINT()
         if not user32.GetCursorPos(ctypes.byref(current_cursor)):
             raise ctypes.WinError()
         if (current_cursor.x, current_cursor.y) != (cursor.x, cursor.y):
             raise RuntimeError("cursor moved before foreground click")
-        target = user32.WindowFromPoint(cursor)
-        if user32.GetForegroundWindow() != hwnd or not (target == hwnd or user32.IsChild(hwnd, target)):
-            raise RuntimeError("target game window does not own foreground click point")
+        if (cursor.x, cursor.y) != (screen_x, screen_y):
+            clip = RECT()
+            if not user32.GetClipCursor(ctypes.byref(clip)):
+                raise ctypes.WinError()
+            if not (clip.left <= screen_x < clip.right and clip.top <= screen_y < clip.bottom):
+                raise RuntimeError("foreground click target outside cursor clipping rectangle")
+            if not user32.SetCursorPos(screen_x, screen_y):
+                raise ctypes.WinError()
+            moved_cursor = True
+        if not user32.GetCursorPos(ctypes.byref(current_cursor)):
+            raise ctypes.WinError()
+        if (current_cursor.x, current_cursor.y) != (screen_x, screen_y):
+            raise RuntimeError("cursor did not reach foreground click target")
+        foreground = user32.GetForegroundWindow()
+        if foreground != hwnd:
+            raise ForegroundClickRefused(f"target game window did not become foreground: {foreground!r}")
+        target = user32.WindowFromPoint(current_cursor)
+        if target != hwnd and not user32.IsChild(hwnd, target):
+            raise ForegroundClickRefused(f"target game window does not own foreground click point: {target!r}")
         user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
         button_down = True
         time.sleep(delay)
@@ -206,7 +259,14 @@ def click_client_foreground(hwnd: int, x: int, y: int, *, delay: float = 0.15) -
     finally:
         if button_down:
             user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        _set_window_origin(hwnd, original.left, original.top)
+        try:
+            if moved_window:
+                _set_window_origin(hwnd, original.left, original.top)
+        finally:
+            # Leave a cursor moved independently during the click where it is.
+            if (moved_cursor and user32.GetCursorPos(ctypes.byref(current_cursor))
+                    and (current_cursor.x, current_cursor.y) == (screen_x, screen_y)):
+                user32.SetCursorPos(cursor.x, cursor.y)
 
 
 def swipe_client(

@@ -121,28 +121,69 @@ class ForegroundClickTests(unittest.TestCase):
         stack.enter_context(patch.object(mouse.time, "sleep"))
         self.origins = stack.enter_context(patch.object(mouse, "_set_window_origin"))
         self.api.GetWindowRect.return_value = 1
-        self.api.GetCursorPos.return_value = 1
-        self.api.ClientToScreen.return_value = 1
         self.api.GetForegroundWindow.return_value = 123
         self.api.WindowFromPoint.return_value = 123
         self.api.IsChild.return_value = 0
+        self.api.MonitorFromWindow.return_value = 456
+        self.origin = (0, 0)
+        self.cursor = (1919, 1079)  # Originally over the desktop taskbar.
+        self.clip = (0, 0, 1920, 1080)
 
-        def to_screen(_hwnd, point):
-            # Simulate translating a client larger than the desktop.
-            if len(self.origins.call_args_list):
-                point._obj.x -= 1714
-                point._obj.y -= 918
+        def work_area(_monitor, info):
+            info._obj.rcWork = mouse.RECT(0, 0, 1920, 1040)
             return 1
 
-        self.api.ClientToScreen.side_effect = to_screen
+        def to_screen(_hwnd, point):
+            point._obj.x += self.origin[0]
+            point._obj.y += self.origin[1]
+            return 1
 
-    def test_real_click_restores_window_and_does_not_post_messages(self):
+        def clip_rect(rect):
+            rect._obj.left, rect._obj.top, rect._obj.right, rect._obj.bottom = self.clip
+            return 1
+
+        def cursor_position(point):
+            point._obj.x, point._obj.y = self.cursor
+            return 1
+
+        def move_cursor(x, y):
+            self.cursor = x, y
+            return 1
+
+        def move_window(_hwnd, x, y):
+            self.origin = x, y
+
+        self.api.GetMonitorInfoW.side_effect = work_area
+        self.api.GetClipCursor.side_effect = clip_rect
+        self.api.ClientToScreen.side_effect = to_screen
+        self.api.GetCursorPos.side_effect = cursor_position
+        self.api.SetCursorPos.side_effect = move_cursor
+        self.origins.side_effect = move_window
+
+    def test_real_click_uses_the_visible_control_and_restores_cursor(self):
         mouse.click_client_foreground(123, 1714, 918)
         self.assertEqual([c.args[0] for c in self.api.mouse_event.call_args_list],
                          [mouse.MOUSEEVENTF_LEFTDOWN, mouse.MOUSEEVENTF_LEFTUP])
+        hit = self.api.WindowFromPoint.call_args.args[0]
+        self.assertEqual((hit.x, hit.y), (1714, 918))
         self.api.PostMessageW.assert_not_called()
+        self.origins.assert_not_called()
+        self.assertEqual(self.cursor, (1919, 1079))
+
+    def test_off_screen_control_is_moved_to_work_area_and_restored(self):
+        mouse.click_client_foreground(123, 2011, 330)
+        self.assertEqual([c.args for c in self.origins.call_args_list], [(123, -1051, 190), (123, 0, 0)])
+        hit = self.api.WindowFromPoint.call_args.args[0]
+        self.assertEqual((hit.x, hit.y), (960, 520))
+        self.assertEqual(self.cursor, (1919, 1079))
+
+    def test_clipped_target_does_not_move_cursor_or_send_input(self):
+        self.clip = (1500, 0, 1920, 1080)
+        with self.assertRaisesRegex(RuntimeError, "outside cursor clipping rectangle"):
+            mouse.click_client_foreground(123, 2011, 330)
         self.api.SetCursorPos.assert_not_called()
-        self.assertEqual(self.origins.call_args_list[-1].args, (123, 0, 0))
+        self.api.mouse_event.assert_not_called()
+        self.assertEqual(self.origin, (0, 0))
 
     def test_obstruction_foreground_denial_or_alignment_error_blocks_input(self):
         for failure in ("obstructed", "foreground", "alignment", "cursor"):
@@ -151,29 +192,33 @@ class ForegroundClickTests(unittest.TestCase):
                 self.origins.reset_mock()
                 self.api.WindowFromPoint.return_value = 999 if failure == "obstructed" else 123
                 self.api.GetForegroundWindow.return_value = 999 if failure == "foreground" else 123
-                self.api.ClientToScreen.return_value = 1
-                saved = self.api.ClientToScreen.side_effect
+                screen = self.api.ClientToScreen.side_effect
+                cursor = self.api.GetCursorPos.side_effect
                 if failure == "alignment":
                     self.api.ClientToScreen.side_effect = lambda *_: 1
                 if failure == "cursor":
                     def moved(_point):
-                        _point._obj.x = 20 if len(self.origins.call_args_list) else 0
+                        _point._obj.x = 20 if self.origin != (0, 0) else 0
                         return 1
                     self.api.GetCursorPos.side_effect = moved
-                with self.assertRaises(RuntimeError):
-                    mouse.click_client_foreground(123, 1714, 918)
+                error = mouse.ForegroundClickRefused if failure in {"obstructed", "foreground"} else RuntimeError
+                with self.assertRaises(error) as caught:
+                    mouse.click_client_foreground(123, 2011, 330)
+                self.assertIs(type(caught.exception), error)
                 self.api.mouse_event.assert_not_called()
                 self.assertEqual(self.origins.call_args_list[-1].args, (123, 0, 0))
-                self.api.ClientToScreen.side_effect = saved
-                self.api.GetCursorPos.side_effect = None
+                self.assertEqual(self.cursor, (1919, 1079))
+                self.api.ClientToScreen.side_effect = screen
+                self.api.GetCursorPos.side_effect = cursor
 
     def test_lost_foreground_releases_button_and_restores_window(self):
         self.api.GetForegroundWindow.side_effect = [123, 999]
         with self.assertRaisesRegex(RuntimeError, "lost foreground"):
-            mouse.click_client_foreground(123, 1714, 918)
+            mouse.click_client_foreground(123, 2011, 330)
         self.assertEqual([c.args[0] for c in self.api.mouse_event.call_args_list],
                          [mouse.MOUSEEVENTF_LEFTDOWN, mouse.MOUSEEVENTF_LEFTUP])
         self.assertEqual(self.origins.call_args_list[-1].args, (123, 0, 0))
+        self.assertEqual(self.cursor, (1919, 1079))
 
     def test_shared_logger_dispatches_foreground_and_dry_run_has_no_input(self):
         with patch.object(reward_flow, "click_client_foreground") as real, \

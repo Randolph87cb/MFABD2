@@ -92,11 +92,19 @@ def read_lobby(image, *, state=None):
         state, _ = classify_state(image)
     if state != "arena_lobby":
         raise ValueError("arena lobby unverified")
-    wine = _crop_text(image, (985, 42, 1077, 95), rf"(0|[1-9]\d?)/{WINE_CAP}")
-    tokens = _crop_text(image, (1245, 42, 1370, 95), r"0|[1-9]\d{0,2}(?:,\d{3})*")
-    if not wine or not tokens:
-        raise ValueError("complete arena lobby currency missing")
-    return {"wine": int(wine.group(1)), "tokens": int(tokens.group().replace(",", ""))}
+    sx, sy = image.width / 2304, image.height / 1296
+    wine = _crop_text(image, (round(985 * sx), round(42 * sy), round(1077 * sx), round(95 * sy)),
+                      rf"(0|[1-9]\d?)/{WINE_CAP}")
+    if not wine:
+        raise ValueError("complete arena lobby free wine balance missing")
+    # Keep the token amount as diagnostic evidence. Localize the text line
+    # without the surrounding HUD, which can split a single amount into boxes.
+    try:
+        tokens = _crop_text(image, (round(1250 * sx), round(54 * sy), round(1365 * sx), round(85 * sy)),
+                            r"0|[1-9]\d{0,2}(?:,\d{3})*")
+    except ValueError:
+        tokens = None
+    return {"wine": int(wine.group(1)), "tokens": int(tokens.group().replace(",", "")) if tokens else None}
 
 
 def return_arena_home(hwnd, image, logger):

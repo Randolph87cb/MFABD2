@@ -11,6 +11,7 @@ from PIL import Image
 
 
 TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
+FIXTURES = Path(__file__).parent / "fixtures/recognition"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -65,9 +66,9 @@ class PassRewardEntryTests(unittest.TestCase):
             (True, pass_page, {"available": True}),
         ]
 
-        with tempfile.TemporaryDirectory() as temporary, patch(
-            "pass_rewards._recognize_actionable_home", return_value=(True, {})
-        ):
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch("pass_rewards._recognize_actionable_home", return_value=(True, {})),
+              patch("pass_rewards._home_pass_target", side_effect=[((.86, .24), {}), ((.865, .25), {})])):
             ok, actual, reason, entered = pass_rewards._enter_with_logger(
                 123,
                 home,
@@ -79,10 +80,68 @@ class PassRewardEntryTests(unittest.TestCase):
         self.assertTrue(entered)
         self.assertIs(actual, pass_page)
         self.assertTrue(all(call.kwargs["foreground"] for call in click.call_args_list))
+        self.assertEqual([entry.args[2] for entry in click.call_args_list], [(.86, .24), (.865, .25)])
         self.assertEqual(
             [entry.kwargs["key"] for entry in click.call_args_list],
             ["home_pass", "home_pass"],
         )
+
+    def test_pre_input_refusal_requires_a_fresh_marked_home_before_retry(self) -> None:
+        home, new_frame, pass_page = _image(), _image(1), _image(10)
+        for actionable, marked, retry in ((True, True, True), (True, False, False), (False, True, False)):
+            with (self.subTest(actionable=actionable, marked=marked), ExitStack() as stack):
+                stack.enter_context(patch.object(pass_rewards, "recognize_home_labels", return_value=(True, {})))
+                stack.enter_context(patch.object(pass_rewards, "detect_home_reward_notification",
+                                                 side_effect=[(True, {}), (marked, {})]))
+                target = stack.enter_context(patch.object(pass_rewards, "_home_pass_target",
+                                                          return_value=((.86, .24), {})))
+                click = stack.enter_context(patch.object(pass_rewards, "_click_logged", side_effect=[
+                    pass_rewards.ForegroundClickRefused("test hit-point refusal"), None,
+                ]))
+                fresh = stack.enter_context(patch.object(pass_rewards, "safe_capture_client", return_value=new_frame))
+                stack.enter_context(patch.object(pass_rewards, "_recognize_actionable_home",
+                                                 return_value=(actionable, {})))
+                capture = stack.enter_context(patch.object(pass_rewards, "_capture_until",
+                                                           return_value=(True, pass_page, {})))
+                ok, image, reason, entered = pass_rewards._enter_with_logger(123, home, dry_run=False, logger=MagicMock())
+                fresh.assert_called_once()
+                self.assertTrue(entered)
+                self.assertEqual(ok, retry)
+                self.assertIs(image, pass_page if retry else new_frame)
+                self.assertEqual(click.call_count, 2 if retry else 1)
+                self.assertEqual(capture.call_count, int(retry))
+                if retry:
+                    self.assertIs(target.call_args.args[0], new_frame)
+                else:
+                    self.assertIn("test hit-point refusal", reason)
+
+    def test_possibly_sent_input_failure_is_not_retried(self) -> None:
+        with (patch.object(pass_rewards, "recognize_home_labels", return_value=(True, {})),
+              patch.object(pass_rewards, "detect_home_reward_notification", return_value=(True, {})),
+              patch.object(pass_rewards, "_home_pass_target", return_value=((.86, .24), {})),
+              patch.object(pass_rewards, "_click_logged", side_effect=RuntimeError("lost foreground")) as click,
+              patch.object(pass_rewards, "safe_capture_client") as fresh):
+            with self.assertRaisesRegex(RuntimeError, "lost foreground"):
+                pass_rewards._enter_with_logger(123, _image(), dry_run=False, logger=MagicMock())
+        click.assert_called_once()
+        fresh.assert_not_called()
+
+    def test_home_pass_label_and_badge_locate_the_same_icon(self) -> None:
+        for name in ("activity-reentry-unchanged-home-2304x1296.png", "home-white-video-background.png"):
+            with self.subTest(name=name), Image.open(FIXTURES / name) as source:
+                home = source.convert("RGB")
+                marked, badge = pass_rewards.detect_home_reward_notification(home, "pass")
+                self.assertTrue(marked)
+                point, label = pass_rewards._home_pass_target(home, badge)
+                self.assertEqual(label["text"], "通行证")
+                self.assertAlmostEqual(point[0], .865, delta=.003)
+                self.assertAlmostEqual(point[1], .249, delta=.003)
+                with self.assertRaisesRegex(ValueError, "same icon"):
+                    pass_rewards._home_pass_target(home, {"center": (badge["center"][0] + .05, badge["center"][1])})
+                home.paste("black", (round(.83 * home.width), round(.26 * home.height),
+                                     round(.90 * home.width), round(.30 * home.height)))
+                with self.assertRaises(ValueError):
+                    pass_rewards._home_pass_target(home, badge)
 
     @patch("pass_rewards.click_ratio_logged")
     @patch("pass_rewards.detect_home_reward_notification", return_value=(False, {}))
@@ -169,7 +228,6 @@ class PassRewardEntryTests(unittest.TestCase):
         )
         self.assertEqual(pass_rewards.PASS_SWIPE_BEGIN, (216 / 1280, 518 / 720))
         self.assertEqual(pass_rewards.PASS_SWIPE_END, (214 / 1280, 190 / 720))
-        self.assertEqual(pass_rewards.HOME_PASS_POINT, (0.873, 0.255))
         self.assertEqual(pass_rewards.PASS_CARD_SELECT_X, 224 / 1280)
         self.assertEqual(pass_rewards.PASS_TASK_LIST_POINT, (0.830, 0.629))
         self.assertEqual(pass_rewards.PASS_CLAIM_ALL_POINT, (0.744, 0.709))
@@ -384,6 +442,7 @@ class PassRewardFlowTests(unittest.TestCase):
             stack.enter_context(
                 patch("pass_rewards.detect_home_reward_notification", return_value=(True, {}))
             )
+            stack.enter_context(patch("pass_rewards._home_pass_target", return_value=((.86, .24), {})))
             stack.enter_context(patch("pass_rewards.recognize_home_labels", return_value=(True, {})))
             stack.enter_context(
                 patch("pass_rewards._confirm_pass_reward_page", return_value=_recognition(True))

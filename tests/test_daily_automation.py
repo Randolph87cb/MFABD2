@@ -248,7 +248,6 @@ class PositionedTextRecognitionTests(unittest.TestCase):
 
     @patch("pass_rewards._capture_until")
     @patch("pass_rewards.click_ratio_logged")
-    @patch("pass_rewards.detect_home_reward_notification", return_value=(True, {}))
     @patch("pass_rewards.recognize_home_labels", return_value=(True, {}))
     @patch("pass_rewards.safe_capture_client")
     @patch("pass_rewards.find_game_window", return_value=123)
@@ -257,11 +256,11 @@ class PositionedTextRecognitionTests(unittest.TestCase):
         _find_game_window: MagicMock,
         safe_capture_client: MagicMock,
         _recognize_home: MagicMock,
-        _detect_notification: MagicMock,
         click_ratio_logged: MagicMock,
         capture_until: MagicMock,
     ) -> None:
-        image = Image.new("RGB", (2000, 1000))
+        with Image.open(FIXTURES / "activity-reentry-unchanged-home-2304x1296.png") as source:
+            image = source.convert("RGB")
         safe_capture_client.return_value = image
         capture_until.return_value = (True, image, {"available": True})
         with tempfile.TemporaryDirectory() as temporary, patch(

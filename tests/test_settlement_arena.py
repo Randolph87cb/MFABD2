@@ -96,6 +96,16 @@ class ArenaTests(unittest.TestCase):
         self.assertFalse(a._arena_arrival(before)[0])
         self.assertTrue(a._arena_arrival(lobby)[0])
 
+    def test_lobby_requires_complete_free_wine_but_tokens_are_diagnostic(self):
+        with Image.open(FIXTURES / "arena-lobby-empty-2567x1446.png") as source:
+            lobby = source.convert("RGB")
+        self.assertEqual(a.read_lobby(lobby), {"wine": 0, "tokens": 14243})
+        lobby.paste("black", (1380, 46, 1535, 105))
+        self.assertEqual(a.read_lobby(lobby), {"wine": 0, "tokens": None})
+        lobby.paste("black", (1090, 46, 1205, 105))
+        with self.assertRaisesRegex(ValueError, "free wine balance missing"):
+            a.read_lobby(lobby, state="arena_lobby")
+
     def test_enter_routes_leftover_season_reward_to_stable_lobby_wait(self):
         with (Image.open(FIXTURES / "arena-season-reward-overlay-2567x1446.png") as overlay,
               patch.object(a, "safe_capture_client", return_value=overlay),

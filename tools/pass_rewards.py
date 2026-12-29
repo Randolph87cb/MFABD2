@@ -27,6 +27,7 @@ from reward_flow import (
     return_to_home,
     swipe_ratio_logged,
 )
+from win32_windowpos_click import ForegroundClickRefused
 
 
 NormalizedRegion = tuple[float, float, float, float]
@@ -56,10 +57,10 @@ PASS_BASIC_LOG_REGION = (0.600, 0.265, 0.115, 0.070)
 PASS_CLAIM_ALL_LOG_REGION = (0.554, 0.669, 0.264, 0.086)
 PASS_ITEM_DETAIL_TEXT_REGION = (0.180, 0.240, 0.460, 0.500)
 PASS_DETAIL_IDENTITY_REGION = (0.280, 0.220, 0.390, 0.500)
+HOME_PASS_LABEL_REGION = (0.840, 0.265, 0.050, 0.032)
 # Interaction points are calibrated from this project's 2567x1446 run logs.
 # The upstream rectangles remain OCR search areas, but its action targets do
 # not line up with the current client layout.
-HOME_PASS_POINT = (0.873, 0.255)
 PASS_TASK_LIST_POINT = (0.830, 0.629)
 PASS_CLAIM_ALL_POINT = (0.744, 0.709)
 PASS_ITEM_POPUP_CLOSE_POINT = (0.740, 0.302)
@@ -710,6 +711,24 @@ def _collect_from_pass_page(
     return False, reason
 
 
+def _home_pass_target(image: Image.Image, badge: dict[str, Any]) -> tuple[tuple[float, float], dict[str, Any]]:
+    """Locate the marked home icon between its label and upper-right badge."""
+    x, y, width, height = HOME_PASS_LABEL_REGION
+    box = (round(x * image.width), round(y * image.height),
+           round((x + width) * image.width), round((y + height) * image.height))
+    crop = image.crop(box)
+    scale = 3
+    crop = crop.resize((crop.width * scale, crop.height * scale))
+    anchors, _ = read_controls(crop, {"home_pass": {"labels": ("通行证",)}})
+    label = unique_target(anchors, "home_pass", crop)
+    label = {**label, "box": [[box[0] + px / scale, box[1] + py / scale] for px, py in label["box"]]}
+    label_x, label_y = target_center(label, image)
+    badge_x, badge_y = badge["center"]
+    if not (0 < badge_x - label_x < .035 and .035 < label_y - badge_y < .09):
+        raise ValueError("home pass label and badge do not identify the same icon")
+    return (label_x, (label_y + badge_y) / 2), label
+
+
 def _enter_with_logger(
     hwnd: int,
     image: Image.Image,
@@ -732,35 +751,44 @@ def _enter_with_logger(
     if not has_notification:
         return True, image, "pass has no reward notification", False
 
-    current = image
-    opened = False
-    next_image = image
+    reason = "点击主页通行证后未识别到通行证页面"
+    first_refusal = None
     for attempt in range(1, MAX_PASS_ENTRY_ATTEMPTS + 1):
-        _click_logged(
-            hwnd,
-            current,
-            HOME_PASS_POINT,
-            key="home_pass",
-            logger=logger,
-            dry_run=dry_run,
-            foreground=True,
-        )
-        if dry_run:
-            return True, image, "dry-run planned open pass reward list", True
-        opened, next_image, _details = _capture_until(
-            hwnd,
-            logger=logger,
-            label=f"pass-page-opened-attempt-{attempt}",
-            recognize=_confirm_pass_reward_page,
-        )
-        if opened:
+        try:
+            point, label = _home_pass_target(image, notification_details)
+        except ValueError as exc:
+            reason = f"pass home target unverified: {exc}"
             break
-        still_home, retry_home_details = _recognize_actionable_home(next_image)
+        logger.event(action="ocr_action_target", key="home_pass", attempt=attempt, region=HOME_PASS_LABEL_REGION,
+                     target=label, point=point, notification_details=notification_details)
+        try:
+            _click_logged(hwnd, image, point, key="home_pass", logger=logger, dry_run=dry_run, foreground=True)
+        except ForegroundClickRefused as exc:
+            reason = f"pass entry refused before button input: {exc}"
+            first_refusal = first_refusal or reason
+            logger.event(action="pass_entry_input_refused", attempt=attempt, error=str(exc))
+            if attempt == MAX_PASS_ENTRY_ATTEMPTS:
+                break
+            image = safe_capture_client(hwnd, logger=logger)
+            screenshot = logger.save_image(image, f"pass-entry-refused-{attempt:02d}.png")
+        else:
+            if dry_run:
+                return True, image, "dry-run planned open pass reward list", True
+            opened, image, _details = _capture_until(
+                hwnd, logger=logger, label=f"pass-page-opened-attempt-{attempt}", recognize=_confirm_pass_reward_page,
+            )
+            if opened:
+                return True, image, "opened pass reward list", True
+            reason = "点击主页通行证后未识别到通行证页面"
+            if attempt == MAX_PASS_ENTRY_ATTEMPTS:
+                break
+            screenshot = None  # The destination wait already saved this frame.
+        still_home, retry_home_details = _recognize_actionable_home(image)
         still_marked = False
         retry_badge_details: dict[str, Any] = {"skipped": "home OCR not confirmed"}
         if still_home:
             still_marked, retry_badge_details = detect_home_reward_notification(
-                next_image,
+                image,
                 "pass",
             )
         logger.event(
@@ -770,18 +798,20 @@ def _enter_with_logger(
             home_details=retry_home_details,
             notification=still_marked,
             notification_details=retry_badge_details,
+            screenshot=str(screenshot) if screenshot else None,
         )
-        if not (still_home and still_marked and attempt < MAX_PASS_ENTRY_ATTEMPTS):
+        if not (still_home and still_marked):
             break
         logger.event(
             action="retry_click",
             key="home_pass",
             attempt=attempt + 1,
-            reason="pass entry click left the OCR-confirmed marked home page unchanged",
+            reason="fresh frame still shows an actionable home with a marked pass",
         )
-        current = next_image
-    reason = "opened pass reward list" if opened else "点击主页通行证后未识别到通行证页面"
-    return opened, next_image, reason, True
+        notification_details = retry_badge_details
+    if first_refusal and reason != first_refusal:
+        reason = f"{first_refusal}；{reason}"
+    return False, image, reason, True
 
 
 def run_pass_rewards(*, dry_run: bool, log_root: Path) -> tuple[bool, str]:
