@@ -1,4 +1,4 @@
-"""Read chapter-one collection progress without travelling or using skills."""
+"""Check chapter-one collection progress and the demonstrated magic-circle route."""
 
 from __future__ import annotations
 
@@ -100,36 +100,172 @@ def recognize_lugo_portal_page(image):
     def matches(name, box):
         return chapter._difference(image, "chapter-portal-" + name, box) < 8
 
-    if not matches("back", (143, 34, 184, 87)):
+    if not _matches_white_icon(image, "chapter-portal-back", (143, 34, 184, 87), cutoff=190):
         return "unknown", {"error": "magic circle back control unverified"}
     if state == "portal":
         if (chapter._one(entries, "村长家", (1210, 398, 1280, 430))
                 and chapter._one(entries, "小镇广场", (1180, 585, 1260, 614))
-                and matches("next", (1825, 587, 1873, 660))):
+                and _matches_white_icon(image, "chapter-portal-next", (1825, 587, 1873, 660), cutoff=190)):
+            if (matches("town-destination", (981, 561, 1047, 663))
+                    and _matches_white_icon(image, "chapter-transfer-town-key", (1002, 634, 1026, 664),
+                                            cutoff=225)):
+                return "town_waypoint", {"numbered_waypoint": 1}
             return "town", {}
         return "unknown", {"error": "town magic circle layout unverified"}
     if (chapter._one(entries, r"战斗[IΙⅠ]卢戈森林", (1030, 1150, 1280, 1215), min_score=.90)
             and chapter._one(entries, "卢戈森林深处", (865, 576, 970, 612))
             and chapter._one(entries, "草药田", (1315, 583, 1400, 617))
-            and matches("previous", (432, 587, 480, 660))
-            and matches("numbered", (932, 603, 1017, 731))
+            and _matches_white_icon(image, "chapter-portal-previous", (432, 587, 480, 660), cutoff=190)
             and matches("grey", (1215, 760, 1277, 825))):
-        return "forest", {"numbered_waypoint": 1, "grey_waypoints": 1}
+        if (matches("numbered", (932, 603, 1017, 731))
+                and _matches_white_icon(image, "chapter-transfer-forest-key", (963, 703, 988, 731), cutoff=225)):
+            return "forest", {"numbered_waypoint": 1, "grey_waypoints": 1}
+        if matches("forest-occupied", (950, 642, 997, 695)):
+            return "forest_here", {}
     return "unknown", {"error": "forest magic circle identity, controls or markers unverified"}
 
 
-def _match_town_home_icon(image):
-    # The house is opaque white, but the visible scene behind it can change
-    # when the same town reloads. Match the house silhouette in both directions.
-    with Image.open(chapter.ASSETS / "chapter-portal-home.png") as source:
-        expected = np.min(np.asarray(source.convert("RGB")), axis=2) >= 225
-    actual = np.min(np.asarray(image.convert("RGB").crop((2133, 50, 2176, 94))), axis=2) >= 225
+def _matches_white_icon(image, name, box, *, cutoff):
+    # The white strokes stay fixed as the scene behind the control changes.
+    with Image.open(chapter.ASSETS / (name + ".png")) as source:
+        expected = np.min(np.asarray(source.convert("RGB")), axis=2) >= cutoff
+    actual = np.min(np.asarray(image.convert("RGB").crop(box)), axis=2) >= cutoff
     union = np.count_nonzero(actual | expected)
     return union > 0 and np.count_nonzero(actual & expected) >= .95 * union
 
 
-def run_lugo_forest_portal_recheck(image, source, town, *, click, wait, two, logger):
-    """Use only the observed ground circle, page arrows, mini-map and back controls."""
+def _match_town_home_icon(image):
+    return _matches_white_icon(image, "chapter-portal-home", (2133, 50, 2176, 94), cutoff=225)
+
+
+def _field_balances(image, entries):
+    boxes = ((895, 45, 1018, 95), (1066, 45, 1255, 95), (1305, 45, 1453, 95))
+    values = [_home_balance(image, entries, box) for box in boxes]
+    if all(values):
+        return tuple(int(value.group().replace(",", "")) for value in values)
+    return None
+
+
+def recognize_lugo_forest_arrival(image):
+    state, details = chapter.recognize_chapter_page(image)
+    if details.get("error") or state != "unknown":
+        return False, details
+    if (chapter._difference(image, "chapter-transfer-forest-minimap", (103, 143, 299, 249)) >= 8
+            or chapter._difference(image, "chapter-transfer-forest-scenery", (920, 304, 1040, 404)) >= 8):
+        return False, {}
+    entries = details["texts"]
+    if (not chapter._one(entries, "M", (225, 275, 270, 315))
+            or chapter._difference(image, "chapter-transfer-forest-ground", (990, 674, 1080, 799)) >= 8):
+        return False, {"error": "Lugo Forest field controls unverified"}
+    balances = _field_balances(image, entries)
+    if balances is None:
+        return False, {"error": "Lugo Forest field balances unverified"}
+    return True, {"balances": balances}
+
+
+def recognize_lugo_forest_current_map(image):
+    found, progress = recognize_lugo_forest_preview(image)
+    if not found:
+        return False, progress
+    if (chapter._difference(image, "chapter-transfer-forest-map-location", (397, 684, 430, 719)) >= 8
+            or chapter._difference(image, "chapter-portal-map-back", (190, 33, 234, 88)) >= 8):
+        return False, {"error": "Lugo Forest current position or map back control unverified"}
+    return True, progress
+
+
+def _portal_page(expected):
+    def read(frame):
+        state, details = recognize_lugo_portal_page(frame)
+        return state == expected, details
+    return read
+
+
+def _lugo_town_field(frame):
+    _, details = recognize_probe_map(frame)
+    found = (details.get("state") == "field" and details.get("scene") == "circle"
+             and not details.get("network_loading"))
+    return found, details
+
+
+def _lugo_home_source(frame):
+    found, details = _lugo_town_field(frame)
+    if found or details.get("error"):
+        return found, details
+    # The foreground home click can hide the HUD while the town and loading
+    # indicator are still visible. This observation only permits waiting.
+    return (chapter._difference(frame, "chapter-circle-scene", (500, 300, 900, 460), shift=True) < 10
+            and chapter._difference(frame, "chapter-transfer-home-loading", (1125, 502, 1179, 554)) < 8), details
+
+
+def _transfer_observer(read, previous, label, logger, *, expected=None):
+    unsafe = {"unsafe or obstructing page", "map submenu open", "conflicting Lugo Forest chest progress"}
+
+    def observe(frame):
+        found, details = read(frame)
+        if found and (expected is None or all(details.get(key) == value for key, value in expected.items())):
+            return True, details
+        # A sent input can leave the source visible until the game responds.
+        # Wait only on that source or a recognized loading frame without input.
+        if not found and details.get("error") not in unsafe:
+            still_previous, previous_details = previous(frame)
+            if still_previous:
+                return False, {}
+            if previous_details.get("error") not in unsafe:
+                state, loading = chapter.classify_state(frame)
+                if state == "loading" and (loading.get("low_information_frame")
+                                           or loading.get("classification_rule") == "game_loading_text"):
+                    return False, {}
+            else:
+                details = previous_details
+        screenshot = logger.save_image(frame, f"{label}-blocked.png")
+        logger.event(action="lugo_forest_transfer_blocked", label=label, details=details, screenshot=str(screenshot))
+        raise RuntimeError(f"{label} 未确认或读数变化；停止输入")
+
+    return observe
+
+
+def run_lugo_forest_transfer(image, *, click, wait, two, progress, balances, logger):
+    """Transfer once in each direction between the two evidenced active circles."""
+    def town_arrival(frame):
+        found, details = _lugo_town_field(frame)
+        if not found:
+            return False, details
+        values = _field_balances(frame, details["texts"])
+        if values is None:
+            return False, {"error": "Lugo town field balances unverified"}
+        return True, {**details, "balances": values}
+
+    def following(read, previous, label, *, keys=(), expected=None):
+        observe = _transfer_observer(read, previous, label, logger, expected=expected)
+        if keys:
+            return two(observe, label, keys)
+        return wait(observe, label)
+
+    field = recognize_lugo_forest_arrival
+    forest_map = recognize_lugo_forest_current_map
+    balance_keys = ("balances",)
+    expected_balances = {"balances": balances}
+    click(image, (975, 668), "lugo_transfer_to_forest")
+    image, _ = following(field, _portal_page("forest"), "lugo-transfer-forest", keys=balance_keys,
+                         expected=expected_balances)
+    click(image, (248, 198), "lugo_transfer_open_forest_map")
+    image, _ = following(forest_map, field, "lugo-transfer-current-map",
+                         keys=("chests", "limit", "percent"), expected=progress)
+    click(image, (207, 62), "lugo_transfer_close_forest_map")
+    image, _ = following(field, forest_map, "lugo-transfer-forest-circle")
+    click(image, (1035, 747), "lugo_transfer_open_forest_circle")
+    image, _ = following(_portal_page("forest_here"), field, "lugo-transfer-forest-portal")
+    click(image, (455, 624), "lugo_transfer_show_town")
+    image, _ = following(_portal_page("town_waypoint"), _portal_page("forest_here"), "lugo-transfer-town-waypoint",
+                         keys=("numbered_waypoint",))
+    click(image, (1014, 600), "lugo_transfer_to_town")
+    return following(town_arrival, _portal_page("town_waypoint"), "lugo-transfer-town", keys=balance_keys,
+                     expected=expected_balances)
+
+
+def run_lugo_forest_portal_recheck(image, source, town, *, click, wait, two, logger,
+                                  transfer_progress=None, balances=None):
+    """Read the two portal pages and restore the original town map."""
     def guarded(read, label):
         def observe(frame):
             found, details = read(frame)
@@ -140,17 +276,10 @@ def run_lugo_forest_portal_recheck(image, source, town, *, click, wait, two, log
             return found, details
         return observe
 
-    def portal(expected):
-        def read(frame):
-            state, details = recognize_lugo_portal_page(frame)
-            return state == expected, details
-        return guarded(read, "lugo-portal-" + expected)
-
-    def town_field(frame):
-        _, details = recognize_probe_map(frame)
-        found = (details.get("state") == "field" and details.get("scene") == "circle"
-                 and not details.get("network_loading"))
-        return found, details
+    def transition(read, previous, label, *, expected=None):
+        if transfer_progress is None:
+            return guarded(read, label)
+        return _transfer_observer(read, previous, label, logger, expected=expected)
 
     def require_control(frame, name, matched):
         if not matched:
@@ -160,36 +289,57 @@ def run_lugo_forest_portal_recheck(image, source, town, *, click, wait, two, log
 
     # The direct ground control was exercised in this spawn. Other safe town
     # spawns can continue the existing return path without opening a portal.
-    if source.get("scene") != "circle" or not source.get("ground_portal"):
+    def ground_point(frame, details):
+        if details.get("ground_portal"):
+            return details["portal_point"]
+        if transfer_progress is not None and chapter._difference(
+                frame, "chapter-transfer-town-ground", (987, 643, 1053, 722)) < 8:
+            return (1021, 684)
+        return None
+
+    if source.get("scene") != "circle" or ground_point(image, source) is None:
         logger.event(action="lugo_forest_portal_skipped", reason="verified ground circle not available")
         return image, None
-    found, observed = town_field(image)
-    if not found or not observed.get("ground_portal"):
+    found, observed = _lugo_town_field(image)
+    point = ground_point(image, observed) if found else None
+    if point is None:
         raise RuntimeError("卢戈镇魔法阵来源未确认；停止输入")
 
-    click(image, observed["portal_point"], "lugo_portal_open")
-    image, _ = wait(portal("town"), "lugo-portal-town")
+    click(image, point, "lugo_portal_open")
+    town_portal = _portal_page("town")
+    label = "lugo-portal-town"
+    image, _ = wait(transition(town_portal, _lugo_town_field, label), label)
     click(image, (1845, 625), "lugo_portal_next")
     fields = ("numbered_waypoint", "grey_waypoints")
-    image, reading = two(portal("forest"), "lugo-portal-forest", fields)
-    click(image, (455, 624), "lugo_portal_previous")
-    image, _ = wait(portal("town"), "lugo-portal-restored-town")
-    click(image, (161, 59), "lugo_portal_close")
-    image, field = wait(guarded(town_field, "lugo-portal-return-field"), "lugo-portal-return-field")
+    label = "lugo-portal-forest"
+    image, reading = two(transition(_portal_page("forest"), town_portal, label), label, fields)
+    if transfer_progress is None:
+        click(image, (455, 624), "lugo_portal_previous")
+        image, _ = wait(guarded(town_portal, "lugo-portal-restored-town"), "lugo-portal-restored-town")
+        click(image, (161, 59), "lugo_portal_close")
+        image, field = wait(guarded(_lugo_town_field, "lugo-portal-return-field"), "lugo-portal-return-field")
+        minimap = "chapter-portal-minimap"
+    else:
+        image, field = run_lugo_forest_transfer(image, click=click, wait=wait, two=two,
+                                                progress=transfer_progress, balances=balances, logger=logger)
+        minimap = "chapter-transfer-town-minimap"
+        reading["travelled"] = True
     if not chapter._one(field["texts"], "M", (225, 275, 270, 315)):
         raise RuntimeError("关闭移动魔法阵后小地图控件未确认；停止输入")
     require_control(image, "minimap",
-                    chapter._difference(image, "chapter-portal-minimap", (193, 160, 295, 243)) < 8)
+                    chapter._difference(image, minimap, (193, 160, 295, 243)) < 8)
     click(image, (248, 198), "lugo_portal_verify_map")
     label = "lugo-portal-verify-map"
     counters = ("collected", "limit")
-    image, restored = two(guarded(recognize_probe_map, label), label, counters)
+    expected = {key: town[key] for key in counters}
+    image, restored = two(transition(recognize_probe_map, _lugo_town_field, label, expected=expected), label, counters)
     if any(restored[key] != town[key] for key in counters):
         raise RuntimeError("关闭移动魔法阵后探查计数变化；停止输入")
     require_control(image, "map-back",
                     chapter._difference(image, "chapter-portal-map-back", (190, 33, 234, 88)) < 8)
     click(image, (207, 62), "lugo_portal_verify_map_back")
-    image, _ = wait(guarded(town_field, "lugo-portal-final-field"), "lugo-portal-final-field")
+    label = "lugo-portal-final-field"
+    image, _ = wait(transition(_lugo_town_field, recognize_probe_map, label), label)
     require_control(image, "home", _match_town_home_icon(image))
     return image, reading
 
@@ -275,11 +425,11 @@ def return_probe_map(hwnd, image, *, logger, expected):
 
 
 def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: bool = False,
-                              forest_portal: bool = False):
+                              forest_portal: bool = False, forest_transfer: bool = False):
     """Home → known town/map → basic probe card → unchanged map/home.
 
-    The official run also reads the forest map and portal previews. These audits
-    never write collection state or click a skill card or destination marker.
+    The official cooldown path can also verify the single zero-cost round trip.
+    This audit does not write collection state or use skills.
     """
     logger = RunLogger(log_root, annotate_clicks=True)
     logger.event(action="start", flow="chapter_probe_recheck", dry_run=dry_run)
@@ -321,6 +471,8 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
             click=click, wait=wait_for_recognition)
 
     try:
+        if forest_transfer and not (forest_preview and forest_portal):
+            stop("传送验证需要地图预览和魔法阵复核")
         ok, image, reason = prepare_actionable_home(hwnd, logger=logger, dry_run=dry_run)
         if not ok:
             stop(reason)
@@ -372,8 +524,18 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
         portal_reading = None
         if forest_portal:
             image, portal_reading = run_lugo_forest_portal_recheck(
-                image, source, after, click=click, wait=wait, two=two, logger=logger)
-        click(image, (2157, 68), "probe_return_home")
+                image, source, after, click=click, wait=wait, two=two, logger=logger,
+                transfer_progress=progress if forest_transfer and after["state"] == "map_cooldown" else None,
+                balances=home_before[home_field])
+        travelled = bool(portal_reading and portal_reading.get("travelled"))
+        if travelled:
+            # The returned town HUD was actionable through the verified foreground backend.
+            click_ratio_logged(hwnd, image, (2157 / 2304, 67 / 1296), key="lugo_transfer_return_home",
+                               foreground=True, logger=logger)
+            recognize_home = _transfer_observer(recognize_home, _lugo_home_source, "probe-home", logger,
+                                                expected={home_field: home_before[home_field]})
+        else:
+            click(image, (2157, 68), "probe_return_home")
         image, home_after = two(recognize_home, "probe-home", (home_field,))
         if home_after[home_field] != home_before[home_field]:
             stop("只读返回后主页余额变化")
@@ -384,10 +546,13 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
                          **progress, teleport_verified=False, returned_home=True)
             reason += f"；卢戈森林地图预览宝箱 {progress['chests']}/{progress['limit']}（{progress['percent']}%）"
         if portal_reading is not None:
-            logger.event(action="lugo_forest_portal_readonly", area="战斗 I 卢戈森林",
-                         **portal_reading, travelled=False, returned_home=True)
+            logger.event(action="lugo_forest_transfer_verified" if travelled else "lugo_forest_portal_readonly",
+                         area="战斗 I 卢戈森林", numbered_waypoint=portal_reading["numbered_waypoint"],
+                         grey_waypoints=portal_reading["grey_waypoints"], travelled=travelled, returned_home=True)
             reason += (f"；卢戈森林移动魔法阵显示编号 {portal_reading['numbered_waypoint']} "
                        f"与 {portal_reading['grey_waypoints']} 个灰色点位")
+            if travelled:
+                reason += "；已完成双向免费传送并核对森林落点、宝箱、原镇计数与主页余额"
         logger.event(action="stop", result="success", reason=reason, cast=False)
         return True, reason
     except Exception as exc:

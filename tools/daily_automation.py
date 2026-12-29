@@ -1631,7 +1631,8 @@ def _execute_daily_phase(phase_id: str, *, master: MasterLogger, run_root: Path)
             master,
             "chapter_probe_recheck",
             lambda *, log_root: run_chapter_probe_recheck(
-                dry_run=False, log_root=log_root, forest_preview=True, forest_portal=True),
+                dry_run=False, log_root=log_root, forest_preview=True, forest_portal=True,
+                forest_transfer=absorb_reason.startswith("skipped:卢戈镇吸收处于已识别冷却")),
             log_root=log_root / "03-probe-recheck",
         )
         # An audit cannot turn an absorption cooldown skip into collection success.

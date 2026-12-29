@@ -202,10 +202,87 @@ class ForestPortalRecognitionTests(unittest.TestCase):
         self.assertEqual(reads, ["lugo_portal_open", "lugo_portal_next"])
 
 
+class ForestTransferTests(unittest.TestCase):
+    def test_native_location_distinguishes_arrival_preview_and_active_waypoints(self):
+        forest = load("chapter-transfer-forest-field")
+        current_map = load("chapter-transfer-forest-map")
+        forest_portal = load("chapter-transfer-forest-here")
+        town_waypoint = load("chapter-transfer-town-waypoint")
+        self.assertEqual(probe.recognize_lugo_forest_arrival(forest),
+                         (True, {"balances": (199326, 132010071, 1254583)}))
+        self.assertEqual(probe.recognize_lugo_forest_current_map(current_map),
+                         (True, {"chests": 2, "limit": 3, "percent": 66}))
+        self.assertEqual(probe.recognize_lugo_portal_page(forest_portal), ("forest_here", {}))
+        self.assertEqual(probe.recognize_lugo_portal_page(town_waypoint),
+                         ("town_waypoint", {"numbered_waypoint": 1}))
+        preview = load("chapter-lugo-forest-preview-2")
+        self.assertFalse(probe.recognize_lugo_forest_current_map(preview)[0])
+        self.assertFalse(probe.recognize_lugo_forest_arrival(load("chapter-field-circle"))[0])
+        forest.paste("black", (993, 680, 1075, 795))
+        self.assertFalse(probe.recognize_lugo_forest_arrival(forest)[0])
+        town_waypoint.paste("black", (1002, 634, 1026, 664))
+        self.assertNotEqual(probe.recognize_lugo_portal_page(town_waypoint)[0], "town_waypoint")
+        forest_waypoint = load("chapter-lugo-forest-portal-2")
+        forest_waypoint.paste("black", (963, 703, 988, 731))
+        self.assertNotEqual(probe.recognize_lugo_portal_page(forest_waypoint)[0], "forest")
+
+    def test_transfer_stops_on_first_paid_or_unknown_frame(self):
+        forest_portal = load("chapter-lugo-forest-portal-2")
+        forest_field = load("chapter-transfer-forest-field")
+        for unsafe in (True, False):
+            with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as temporary:
+                entries = [(1150, 630, "购买", .99)] if unsafe else []
+                unknown = Image.new("RGB", forest_field.size, (100, 120, 140))
+                logger = probe.RunLogger(Path(temporary))
+                clicks = []
+
+                def two(read, label, keys):
+                    read(unknown)
+                    self.fail("continued past the first unexpected frame")
+
+                with patch.object(probe.chapter, "_entries", return_value=entries), \
+                     patch.object(probe.chapter, "classify_state", return_value=("unknown", {})):
+                    with self.assertRaises(RuntimeError):
+                        probe.run_lugo_forest_transfer(
+                            forest_portal, click=lambda image, point, key: clicks.append(key),
+                            wait=None, two=two, progress={}, balances=(), logger=logger)
+                self.assertEqual(clicks, ["lugo_transfer_to_forest"])
+                self.assertTrue((Path(temporary) / "lugo-transfer-forest-blocked.png").is_file())
+
+    def test_transfer_preparation_stops_when_portal_title_is_hidden(self):
+        town_portal = load("chapter-portal")
+        unknown = town_portal.copy()
+        unknown.paste("black", (250, 28, 515, 95))
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch("reward_flow.safe_capture_client", side_effect=[unknown, town_portal]) as capture:
+            logger = probe.RunLogger(Path(temporary))
+            clicks = []
+            source = {"scene": "circle", "ground_portal": True, "portal_point": (1010, 678)}
+            town_field = load("chapter-field-circle")
+            read_town = probe._lugo_town_field
+
+            def field(image):
+                if image is town_field:
+                    return True, source
+                return read_town(image)
+
+            def wait(read, label):
+                return probe.wait_for_recognition(1, logger=logger, label=label, recognize=read)
+
+            with patch.object(probe, "_lugo_town_field", side_effect=field):
+                with self.assertRaisesRegex(RuntimeError, "lugo-portal-town"):
+                    probe.run_lugo_forest_portal_recheck(
+                        town_field, source, {}, click=lambda image, point, key: clicks.append(key),
+                        wait=wait, two=None, logger=logger, transfer_progress={}, balances=())
+            self.assertEqual(clicks, ["lugo_portal_open"])
+            self.assertEqual(capture.call_count, 1)
+            self.assertTrue((Path(temporary) / "lugo-portal-town-blocked.png").is_file())
+
+
 class ProbeFlowTests(unittest.TestCase):
     def run_flow(self, *, fail=None, change=None, nonempty=False, dry_run=False, no_window=False,
                  collection_image=None, lost_map=None, forest_preview=False, preview_source=None,
-                 forest_portal=False, ground_portal=True, obscured_control=None):
+                 forest_portal=False, ground_portal=True, obscured_control=None, forest_transfer=False):
         home = load("chapter-probe-home")
         calls = []
         captures = []
@@ -236,7 +313,7 @@ class ProbeFlowTests(unittest.TestCase):
             elif label.startswith("lugo-forest-preview-"):
                 details = {"chests": 2, "limit": 3, "percent": 66}
             elif label.startswith("lugo-forest-restored-town-"):
-                details = {"collected": 0, "limit": 3}
+                details = {"collected": 0, "limit": 3, "state": "map_cooldown"}
             elif label == "probe-tab-one" and forest_portal:
                 details.update(scene="circle", ground_portal=ground_portal, portal_point=(1010, 678))
             elif label.startswith("lugo-portal-forest-"):
@@ -277,8 +354,17 @@ class ProbeFlowTests(unittest.TestCase):
             stack.enter_context(patch.object(probe, "recognize_probe_map",
                                              return_value=lost_map[3] if lost_map else (False, field_reading)))
             stack.enter_context(patch.object(probe.time, "sleep"))
+            if forest_transfer:
+                transfer = stack.enter_context(patch.object(probe, "run_lugo_forest_portal_recheck", return_value=(
+                    home, {"numbered_waypoint": 1, "grey_waypoints": 1, "travelled": True})))
             result = probe.run_chapter_probe_recheck(dry_run=dry_run, log_root=Path(temporary),
-                                                    forest_preview=forest_preview, forest_portal=forest_portal)
+                                                    forest_preview=forest_preview, forest_portal=forest_portal,
+                                                    forest_transfer=forest_transfer)
+            if forest_transfer:
+                self.assertEqual(transfer.call_args.kwargs["transfer_progress"], {"chests": 2, "limit": 3, "percent": 66})
+                self.assertEqual(transfer.call_args.kwargs["balances"], balances)
+                foreground_click = probe.click_ratio_logged.call_args_list[-1]
+                self.assertTrue(foreground_click.kwargs["foreground"])
             self.assertFalse(list(Path(temporary).rglob("*.json")), "read-only flow must not write collection state")
         return result, calls, captures
 
@@ -358,7 +444,9 @@ class ProbeFlowTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
     def test_real_phase_preserves_skip_and_propagates_audit_failure(self):
-        for absorb_reason, probe_ok in (("skipped:cooldown", True), ("absorb completed", True), ("skipped:cooldown", False)):
+        cooldown = "skipped:卢戈镇吸收处于已识别冷却，两帧复核并返回主页"
+        for absorb_reason, probe_ok in ((cooldown, True), ("absorb completed", True),
+                                        ("skipped:本游戏日单章采集已记录，不重复输入", True), (cooldown, False)):
             order = []
             with tempfile.TemporaryDirectory() as temporary, \
                  patch.object(daily, "ensure_home", return_value=(True, "home")), \
@@ -374,6 +462,7 @@ class ProbeFlowTests(unittest.TestCase):
                 self.assertEqual(order, ["absorb", "probe"])
                 self.assertEqual(audit.call_args.kwargs["forest_preview"], True)
                 self.assertEqual(audit.call_args.kwargs["forest_portal"], True)
+                self.assertEqual(audit.call_args.kwargs["forest_transfer"], absorb_reason == cooldown)
 
     def test_portal_audit_verifies_original_map_and_does_not_select_a_destination(self):
         result, calls, _ = self.run_flow(forest_preview=True, forest_portal=True)
@@ -395,6 +484,16 @@ class ProbeFlowTests(unittest.TestCase):
         self.assertTrue(result[0], result)
         self.assertEqual(calls[-1][0], "probe_return_home")
         self.assertFalse(any(key.startswith("lugo_portal") for key, _ in calls))
+
+    def test_transfer_requires_verified_home_before_reporting_success(self):
+        for final_balance in (None, 1):
+            with self.subTest(final_balance=final_balance):
+                change = None if final_balance is None else ("probe-home-2", "balances", (0, 0, final_balance))
+                result, calls, _ = self.run_flow(forest_preview=True, forest_portal=True,
+                                                 forest_transfer=True, change=change)
+                self.assertEqual(result[0], final_balance is None)
+                self.assertEqual(calls[-1][0], "lugo_transfer_return_home")
+                self.assertFalse(any(key == "probe_return_home" for key, _ in calls))
 
     def test_portal_failures_stop_before_the_next_input(self):
         for options, last_input in (
