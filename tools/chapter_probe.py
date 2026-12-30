@@ -16,6 +16,10 @@ from reward_flow import _recognize_actionable_home, click_ratio_logged, prepare_
 from season_activity import HOME_BALANCE_BOXES, _home_balance, recognize_season_home
 
 
+CHEST_PROGRESS_FIELDS = ("chests", "limit", "percent")
+MAP_PREVIEW_OBSTRUCTION = re.compile(r"购买|充值|补充|不足|确认|取消|自动移动|是否|无法使用|战斗区|魔法阵")
+
+
 def recognize_probe_map(image):
     state, details = chapter.recognize_chapter_page(image)
     details = {**details, "state": state}
@@ -31,13 +35,23 @@ def recognize_probe_map(image):
     return True, {**details, "collected": int(count.group(1)), "limit": 3}
 
 
+def _visible_chest_progress(entries):
+    count = chapter._one(entries, r"([0-3])/3", (285, 1194, 370, 1225))
+    percent = chapter._one(entries, r"(0|[1-9][0-9]?|100)%", (645, 1170, 710, 1198))
+    if not (count and percent):
+        return False, {"error": "missing Lugo Forest chest progress", "texts": entries}
+    chests, percentage = int(count.group(1)), int(percent.group(1))
+    if chests * 100 // 3 != percentage:
+        return False, {"error": "conflicting Lugo Forest chest progress", "texts": entries}
+    return True, {"chests": chests, "limit": 3, "percent": percentage}
+
+
 def recognize_lugo_forest_preview(image):
     if image.size != (2304, 1296):
         return False, {"error": "unverified client size"}
     try:
         entries = chapter._entries(image)
-        if any(re.search(r"购买|充值|补充|不足|确认|取消|自动移动|是否|无法使用|战斗区|魔法阵", text)
-               for _, _, text, score in entries if score >= .55):
+        if any(MAP_PREVIEW_OBSTRUCTION.search(text) for _, _, text, score in entries if score >= .55):
             return False, {"error": "unsafe or obstructing page", "texts": entries}
         if not (
             chapter._one(entries, r"战斗[IΙⅠ]卢戈森林", (280, 35, 557, 90), min_score=.90)
@@ -50,18 +64,110 @@ def recognize_lugo_forest_preview(image):
             and chapter._difference(image, "chapter-lugo-forest-path", (575, 475, 735, 602)) < 8
         ):
             return False, {"error": "unverified Lugo Forest preview or controls", "texts": entries}
-        count = chapter._one(entries, r"([0-3])/3", (285, 1194, 370, 1225))
-        percent = chapter._one(entries, r"(0|[1-9][0-9]?|100)%", (645, 1170, 710, 1198))
-        if not (count and percent):
-            return False, {"error": "missing Lugo Forest chest progress", "texts": entries}
-        if int(count.group(1)) * 100 // 3 != int(percent.group(1)):
-            return False, {"error": "conflicting Lugo Forest chest progress", "texts": entries}
-        return True, {"chests": int(count.group(1)), "limit": 3, "percent": int(percent.group(1))}
+        return _visible_chest_progress(entries)
     except Exception as exc:
         return False, {"error": repr(exc)}
 
 
-def run_lugo_forest_preview(image, town, *, click, two, logger):
+def recognize_lugo_forest_depths_preview(image):
+    if image.size != (2304, 1296):
+        return False, {"error": "unverified client size"}
+    if not _preview_map_background_clear(image):
+        return False, {"error": "unsafe or obstructing page"}
+    try:
+        entries = chapter._entries(image)
+        if any(MAP_PREVIEW_OBSTRUCTION.search(text) for _, _, text, score in entries if score >= .55):
+            return False, {"error": "unsafe or obstructing page", "texts": entries}
+        if not (
+            chapter._one(entries, "战斗(?:Ⅱ|II)卢戈森林深处", (405, 35, 535, 90))
+            and chapter._one(entries, "出现风属性怪物", (677, 38, 855, 84))
+            and chapter._one(entries, "卢戈河", (312, 360, 385, 405))
+            and chapter._one(entries, "此地区没有正在进行的探索。", (1100, 90, 1430, 150))
+            and chapter._one(entries, "世界地图", (1900, 1170, 2130, 1240))
+            and _matches_white_icon(image, "chapter-lugo-forest-map-prev", (263, 616, 290, 653), cutoff=225)
+            and chapter._difference(image, "chapter-lugo-forest-chest", (303, 1153, 348, 1192)) < 8
+            and chapter._difference(image, "chapter-lugo-forest-depths-path", (570, 365, 785, 470)) < 8
+        ):
+            return False, {"error": "unverified Lugo Forest Depths map or controls", "texts": entries}
+        return _visible_chest_progress(entries)
+    except Exception as exc:
+        return False, {"error": repr(exc)}
+
+
+def _preview_map_background_clear(image):
+    # The right panel is blurred on these three map pages. Long, sharp
+    # horizontal or vertical edges there indicate an overlay even without OCR.
+    background = np.asarray(image.convert("RGB").crop((1035, 250, 2260, 1090)), dtype=np.int16)
+    for axis in (0, 1):
+        edges = np.max(np.abs(np.diff(background, axis=axis)), axis=2) >= 16
+        if edges.sum(axis=1 - axis).max() > 25:
+            return False
+    return True
+
+
+def _recognize_preview_forest(image):
+    if image.size == (2304, 1296) and not _preview_map_background_clear(image):
+        return False, {"error": "unsafe or obstructing page"}
+    return recognize_lugo_forest_preview(image)
+
+
+def _recognize_preview_town(image):
+    if image.size == (2304, 1296) and not _preview_map_background_clear(image):
+        return False, {"error": "unsafe or obstructing page"}
+    found, details = recognize_probe_map(image)
+    if found and any(MAP_PREVIEW_OBSTRUCTION.search(text)
+                     for _, _, text, score in details["texts"] if score >= .55):
+        return False, {**details, "error": "unsafe or obstructing page"}
+    return found, details
+
+
+def _block_preview(frame, label, logger, details):
+    screenshot = logger.save_image(frame, f"{label}-blocked.png")
+    logger.event(action="lugo_forest_depths_preview_blocked", label=label, details=details,
+                 screenshot=str(screenshot))
+    raise RuntimeError(f"{label} 页面、控件或读数未确认；停止输入")
+
+
+def _preview_transition(recognize, previous, previous_reading, label, logger, *, expected=None):
+    reached = False
+
+    def observe(frame):
+        nonlocal reached
+        found, details = recognize(frame)
+        if found and (expected is None or all(details.get(key) == value for key, value in expected.items())):
+            reached = True
+            return True, details
+        # Only an unchanged source can account for a delayed flip. Once the
+        # destination appeared, both readings must be of that map.
+        if not found and not reached and details.get("error") != "unsafe or obstructing page":
+            prior, prior_details = previous(frame)
+            if prior and all(prior_details.get(key) == value for key, value in previous_reading.items()):
+                return False, {}
+        _block_preview(frame, label, logger, details)
+
+    return observe
+
+
+def run_lugo_forest_depths_preview(image, forest, *, click, two, logger):
+    """Read Battle II's visible chest panel and restore the Battle I preview."""
+    label = "lugo-forest-depths-preview"
+    if not _matches_white_icon(image, "chapter-lugo-map-next", (977, 616, 1004, 653), cutoff=225):
+        _block_preview(image, label, logger, {"error": "forest right arrow missing"})
+    click(image, (990, 634), "lugo_forest_depths_next")
+    observe = _preview_transition(recognize_lugo_forest_depths_preview, _recognize_preview_forest,
+                                  forest, label, logger)
+    image, reading = two(observe, label, CHEST_PROGRESS_FIELDS)
+    click(image, (276, 634), "lugo_forest_depths_previous")
+    label = "lugo-forest-depths-restored-forest"
+    observe = _preview_transition(_recognize_preview_forest, recognize_lugo_forest_depths_preview,
+                                  reading, label, logger, expected=forest)
+    image, _ = two(observe, label, CHEST_PROGRESS_FIELDS)
+    logger.event(action="lugo_forest_depths_preview_readonly", area="战斗 II 卢戈森林深处",
+                 visible_chest_progress=reading, forest_restored=True)
+    return image
+
+
+def run_lugo_forest_preview(image, town, *, click, two, logger, depths_preview=False):
     """Read the adjacent forest preview and restore the verified town map."""
     def guarded(recognize, label):
         def observe(candidate):
@@ -79,10 +185,23 @@ def run_lugo_forest_preview(image, town, *, click, two, logger):
         raise RuntimeError("卢戈镇地图翻页箭头未确认；停止输入")
     preview = "lugo-forest-preview"
     restored_town = "lugo-forest-restored-town"
+    town_fields = ("collected", "limit", "state") if depths_preview else ("collected", "limit")
+    town_reading = {key: town[key] for key in town_fields}
+    forest_observer = guarded(recognize_lugo_forest_preview, preview)
+    if depths_preview:
+        if not _preview_map_background_clear(image):
+            _block_preview(image, preview, logger, {"error": "obstructed town map"})
+        forest_observer = _preview_transition(_recognize_preview_forest, _recognize_preview_town,
+                                              town_reading, preview, logger)
     click(image, (990, 634), "lugo_forest_preview_next")
-    image, progress = two(guarded(recognize_lugo_forest_preview, preview), preview, ("chests", "limit", "percent"))
+    image, progress = two(forest_observer, preview, CHEST_PROGRESS_FIELDS)
+    town_observer = guarded(recognize_probe_map, restored_town)
+    if depths_preview:
+        image = run_lugo_forest_depths_preview(image, progress, click=click, two=two, logger=logger)
+        town_observer = _preview_transition(_recognize_preview_town, _recognize_preview_forest,
+                                            progress, restored_town, logger, expected=town_reading)
     click(image, (276, 634), "lugo_forest_preview_previous")
-    image, restored = two(guarded(recognize_probe_map, restored_town), restored_town, ("collected", "limit"))
+    image, restored = two(town_observer, restored_town, town_fields)
     if (restored["collected"], restored["limit"]) != (town["collected"], town["limit"]):
         raise RuntimeError("返回卢戈镇后探查计数变化；停止输入")
     return image, restored, progress
@@ -403,6 +522,29 @@ def recognize_probe_home(image):
         return False, {"error": repr(exc)}
 
 
+def _recognize_depths_tab_source(image):
+    found, details = recognize_probe_return_field(image)
+    return (found and chapter._difference(image, "chapter-depths-tab-one-inactive", (1985, 1190, 2027, 1232)) < 8
+            and chapter._difference(image, "chapter-depths-tab-three-active", (2167, 1190, 2210, 1230)) < 8,
+            details)
+
+
+def _recognize_depths_tab_restored(image):
+    found, details = recognize_probe_return_field(image)
+    return (found and _match_town_home_icon(image)
+            and min(chapter._difference(image, name, (1985, 1190, 2027, 1232))
+                    for name in ("chapter-depths-tab-one-active", "chapter-depths-tab-one-pressed")) < 8,
+            details)
+
+
+def _recognize_depths_home_source(image):
+    if image.size == (2304, 1296) and _matches_white_icon(
+        image, "chapter-depths-home-load-logo", (985, 597, 1320, 704), cutoff=45
+    ):
+        return True, {}
+    return _recognize_depths_tab_restored(image)
+
+
 def return_probe_map(hwnd, image, *, logger, expected):
     """One bounded navigation recovery only on a fresh identical safe map."""
     for attempt in range(2):
@@ -425,7 +567,8 @@ def return_probe_map(hwnd, image, *, logger, expected):
 
 
 def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: bool = False,
-                              forest_portal: bool = False, forest_transfer: bool = False):
+                              forest_portal: bool = False, forest_transfer: bool = False,
+                              forest_depths_preview: bool = False):
     """Home → known town/map → basic probe card → unchanged map/home.
 
     The official cooldown path can also verify the single zero-cost round trip.
@@ -473,6 +616,8 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
     try:
         if forest_transfer and not (forest_preview and forest_portal):
             stop("传送验证需要地图预览和魔法阵复核")
+        if forest_depths_preview and not forest_preview:
+            stop("卢戈森林深处预览需要先验证卢戈森林预览")
         ok, image, reason = prepare_actionable_home(hwnd, logger=logger, dry_run=dry_run)
         if not ok:
             stop(reason)
@@ -516,11 +661,26 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
         image, after = read_map(image, source, "probe_verify_map", "probe-map-after")
         if any(before[key] != after[key] for key in ("collected", "limit")):
             stop("探查采集计数发生变化，不记只读完成")
+        visited_depths = forest_depths_preview and after["state"] == "map_cooldown"
         if forest_preview:
-            image, after, progress = run_lugo_forest_preview(image, after, click=click, two=two, logger=logger)
-        image, _ = return_probe_map(hwnd, image, logger=logger, expected=after)
+            image, after, progress = run_lugo_forest_preview(
+                image, after, click=click, two=two, logger=logger, depths_preview=visited_depths)
+        if visited_depths:
+            label = "lugo-forest-depths-return-field"
+            if not _matches_white_icon(image, "chapter-portal-map-back", (190, 33, 234, 88), cutoff=225):
+                _block_preview(image, label, logger, {"error": "town map back control missing"})
+            observe = _preview_transition(_recognize_depths_tab_source, _recognize_preview_town,
+                                          {key: after[key] for key in ("collected", "limit", "state")},
+                                          label, logger)
+            click(image, (208, 60), "lugo_forest_depths_close_map")
+            image, _ = wait(observe, label)
+            recognize_tab_one = _preview_transition(_recognize_depths_tab_restored, _recognize_depths_tab_source,
+                                                    {}, "probe-tab-one", logger)
+        else:
+            image, _ = return_probe_map(hwnd, image, logger=logger, expected=after)
+            recognize_tab_one = recognize_probe_return_field
         click(image, (2008, 1214), "probe_restore_tab_one")
-        image, source = wait(recognize_probe_return_field, "probe-tab-one")
+        image, source = wait(recognize_tab_one, "probe-tab-one")
         portal_reading = None
         if forest_portal:
             image, portal_reading = run_lugo_forest_portal_recheck(
@@ -535,6 +695,12 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
             recognize_home = _transfer_observer(recognize_home, _lugo_home_source, "probe-home", logger,
                                                 expected={home_field: home_before[home_field]})
         else:
+            if visited_depths:
+                if not _match_town_home_icon(image):
+                    _block_preview(image, "probe-home", logger, {"error": "town home control missing"})
+                recognize_home = _preview_transition(recognize_home, _recognize_depths_home_source, {},
+                                                     "probe-home", logger,
+                                                     expected={home_field: home_before[home_field]})
             click(image, (2157, 68), "probe_return_home")
         image, home_after = two(recognize_home, "probe-home", (home_field,))
         if home_after[home_field] != home_before[home_field]:
@@ -545,6 +711,8 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
             logger.event(action="lugo_forest_preview_readonly", area="战斗 I 卢戈森林",
                          **progress, teleport_verified=False, returned_home=True)
             reason += f"；卢戈森林地图预览宝箱 {progress['chests']}/{progress['limit']}（{progress['percent']}%）"
+        if visited_depths:
+            reason += "；已复核卢戈森林深处预览、逐页复位并核对主页余额"
         if portal_reading is not None:
             logger.event(action="lugo_forest_transfer_verified" if travelled else "lugo_forest_portal_readonly",
                          area="战斗 I 卢戈森林", numbered_waypoint=portal_reading["numbered_waypoint"],

@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import chapter_probe as probe
@@ -137,6 +137,115 @@ class ForestPreviewRecognitionTests(unittest.TestCase):
             self.assertTrue((root / "lugo-forest-preview-blocked.png").is_file())
         self.assertEqual(capture.call_count, 1)
         self.assertEqual(clicks, ["lugo_forest_preview_next"])
+
+
+class ForestDepthsPreviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.town = load("chapter-probe-map-after")
+        cls.forest = load("chapter-lugo-forest-preview-2")
+        cls.depths = load("chapter-lugo-forest-depths-preview")
+
+    def test_native_map_identity_and_visible_chest_panel(self):
+        self.assertEqual(probe.recognize_lugo_forest_depths_preview(self.depths),
+                         (True, {"chests": 2, "limit": 3, "percent": 66}))
+        for image in (self.forest, self.town, load("chapter-map-submenu")):
+            self.assertFalse(probe.recognize_lugo_forest_depths_preview(image)[0])
+        for box in ((263, 616, 290, 653), (285, 35, 635, 90),
+                    (285, 1194, 370, 1225), (570, 365, 785, 470)):
+            covered = self.depths.copy()
+            covered.paste("black", box)
+            self.assertFalse(probe.recognize_lugo_forest_depths_preview(covered)[0])
+
+    def run_preview(self, frames, *, forest=None):
+        clicks = []
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch("reward_flow.safe_capture_client", side_effect=frames) as capture:
+            root = Path(temporary)
+            logger = probe.RunLogger(root)
+
+            def two(recognize, label, fields):
+                readings = []
+                for index in (1, 2):
+                    found, image, reading = probe.wait_for_recognition(
+                        1, logger=logger, label=f"{label}-{index}", recognize=recognize, timeout=30)
+                    self.assertTrue(found, reading)
+                    readings.append(tuple(reading[key] for key in fields))
+                if readings[0] != readings[1]:
+                    raise RuntimeError("different readings")
+                return image, reading
+
+            error = None
+            try:
+                probe.run_lugo_forest_depths_preview(
+                    self.forest if forest is None else forest, {"chests": 2, "limit": 3, "percent": 66},
+                    click=lambda image, point, key: clicks.append((key, point)), two=two, logger=logger)
+            except RuntimeError as exc:
+                error = str(exc)
+            return clicks, error, capture.call_count, sorted(p.name for p in root.glob("*-blocked.png"))
+
+    def test_verified_source_can_wait_once_without_another_click(self):
+        clicks, error, captures, blocked = self.run_preview(
+            [self.forest, self.depths, self.depths, self.depths, self.forest, self.forest])
+        self.assertIsNone(error)
+        self.assertEqual(captures, 6)
+        self.assertEqual(blocked, [])
+        self.assertEqual(clicks, [("lugo_forest_depths_next", (990, 634)),
+                                  ("lugo_forest_depths_previous", (276, 634))])
+
+    def test_unknown_or_obscured_page_stops_before_next_input(self):
+        forest = self.forest.copy()
+        forest.paste("black", (977, 616, 1004, 653))
+        clicks, error, captures, blocked = self.run_preview([], forest=forest)
+        self.assertEqual((clicks, captures), ([], 0))
+        self.assertIn("停止输入", error)
+        self.assertEqual(blocked, ["lugo-forest-depths-preview-blocked.png"])
+        depths = self.depths.copy()
+        depths.paste("black", (263, 616, 290, 653))
+        covered = self.depths.copy()
+        modal = ImageDraw.Draw(covered)
+        modal.rounded_rectangle((850, 416, 1500, 800), radius=30, fill="#34343c")
+        modal.rectangle((950, 585, 1060, 686), fill="#bfbfc7")
+        for frame in (depths, covered, self.town):
+            clicks, error, captures, blocked = self.run_preview([self.depths, frame, self.depths])
+            self.assertIn("停止输入", error)
+            self.assertEqual((len(clicks), captures), (1, 2))
+            self.assertEqual(blocked, ["lugo-forest-depths-preview-blocked.png"])
+        clicks, error, captures, blocked = self.run_preview(
+            [self.depths, self.depths, self.forest, self.town, self.forest])
+        self.assertIn("停止输入", error)
+        self.assertEqual((len(clicks), captures), (2, 4))
+        self.assertEqual(blocked, ["lugo-forest-depths-restored-forest-blocked.png"])
+
+    def test_restored_town_must_still_be_in_cooldown(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observe = probe._preview_transition(
+                probe._recognize_preview_town, probe._recognize_preview_forest,
+                {"chests": 2, "limit": 3, "percent": 66}, "town", probe.RunLogger(root),
+                expected={"collected": 0, "limit": 3, "state": "map_cooldown"})
+            self.assertTrue(observe(self.town)[0])
+            with self.assertRaisesRegex(RuntimeError, "停止输入"):
+                observe(load("chapter-map-ready"))
+            self.assertTrue((root / "town-blocked.png").is_file())
+
+    def test_field_tab_controls_and_home_button_are_required(self):
+        tab_one_box = (1970, 1175, 2045, 1250)
+        source = load("chapter-field-ready")
+        restored = load("chapter-field-board")
+        self.assertTrue(probe._recognize_depths_tab_source(source)[0])
+        self.assertTrue(probe._recognize_depths_tab_restored(restored)[0])
+        wrong_tab = restored.copy()
+        wrong_tab.paste(source.crop(tab_one_box), tab_one_box)
+        self.assertFalse(probe._recognize_depths_tab_restored(wrong_tab)[0])
+        for recognize, frame, box in (
+            (probe._recognize_depths_tab_source, source, tab_one_box),
+            (probe._recognize_depths_tab_restored, restored, tab_one_box),
+            (probe._recognize_depths_home_source, restored, (2133, 50, 2176, 94)),
+        ):
+            hidden = frame.copy()
+            hidden.paste("black", box)
+            self.assertFalse(recognize(hidden)[0])
 
 
 class ForestPortalRecognitionTests(unittest.TestCase):
@@ -463,6 +572,7 @@ class ProbeFlowTests(unittest.TestCase):
                 self.assertEqual(audit.call_args.kwargs["forest_preview"], True)
                 self.assertEqual(audit.call_args.kwargs["forest_portal"], True)
                 self.assertEqual(audit.call_args.kwargs["forest_transfer"], absorb_reason == cooldown)
+                self.assertEqual(audit.call_args.kwargs["forest_depths_preview"], absorb_reason == cooldown)
 
     def test_portal_audit_verifies_original_map_and_does_not_select_a_destination(self):
         result, calls, _ = self.run_flow(forest_preview=True, forest_portal=True)
