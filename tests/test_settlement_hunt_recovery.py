@@ -25,6 +25,29 @@ class HuntRecoveryTests(unittest.TestCase):
                         entries[:5] + [(430, 592, "狩猎场", .99)]):
             self.assertIsNone(settlement.compact_hunt_rows(invalid, business_only=True))
 
+    def test_only_completed_trailing_rows_are_readonly_evidence(self):
+        image = Image.new("RGB", (2304, 1296))
+        titles = ["圣石洞穴", "Lv.30餐馆营业额现状", "格鲁菲餐厅", "Lv.3渔笼收获情况",
+                  "玩法奖励", "任务奖励", "狩猎场"]
+        entries = [(430, 160 + 144 * index, title, .99) for index, title in enumerate(titles)]
+        entries += [(1620, 1024, "0次", .99), (2116, 1070, "完成", .99)]
+        details = dict(texts=entries, resources=("1", "0/90", "60/60"))
+        compact = settlement.compact_hunt_rows(entries, image=image)
+        self.assertEqual(compact, {"圣石洞穴": 160})
+        rice = hunt.read_hunt(image, "hunting_ground", details)
+        self.assertEqual(rice["status"], "exhausted")
+        self.assertNotIn("point", rice)
+        self.assertIsNone(settlement.compact_hunt_rows(entries[:-1], image=image))
+        self.assertIsNone(settlement.compact_hunt_rows(entries[:5] + entries[6:], image=image))
+        for balance in ("6/90", "90/90"):
+            with self.assertRaises(ValueError):
+                hunt.read_hunt(image, "hunting_ground", {**details, "resources": ("1", balance, "60/60")})
+        after = [(x, y - 144, text, score) for x, y, text, score in entries[1:]]
+        after += [(430, 1024, "圣石洞穴", .99), (1620, 1024, "0次", .99), (2116, 1070, "完成", .99)]
+        cave = hunt.read_hunt(image, "crystal_cave", dict(texts=after, resources=("1", "0/90", "0/60")))
+        self.assertEqual(cave["status"], "exhausted")
+        self.assertNotIn("point", cave)
+
     def test_background_text_and_merged_prompt_require_real_reward_controls(self):
         source = Path(__file__).parent / "fixtures/recognition/settlement-income-reward-2304x1296.png"
         entries = [(1150, 402, "REWARD", .99), (1150, 459, "获得2种", .99),

@@ -146,8 +146,8 @@ def hunt_rows(image, entries):
     return matching[0] if len(matching) == 1 else {}
 
 
-def compact_hunt_rows(entries, *, business_only=False):
-    """Prove the top by its neighbors. Only business may ignore trailing hunts."""
+def compact_hunt_rows(entries, *, business_only=False, image=None):
+    """Prove active slots at the top; trailing completed hunts add no action slots."""
     rows = _customer_scan_rows(entries)
     income = rows.get(TITLES["restaurant_income"])
     if income is None:
@@ -167,12 +167,20 @@ def compact_hunt_rows(entries, *, business_only=False):
         if abs(rows.get(title, 0) - income - 144 * index) > 5:
             return None
     next_y = income + 144 * (len(following) + 1)
-    if not any(abs(rows.get(title, 0) - next_y) <= 5
-               for title in ("任务奖励", "玩法奖励", r"免费抽抽乐[一－—-]服装", r"免费抽抽乐[一－—-]装备")):
+    rewards = ("任务奖励", "玩法奖励", r"免费抽抽乐[一－—-]服装", r"免费抽抽乐[一－—-]装备")
+    if not any(abs(rows.get(title, 0) - next_y) <= 5 for title in rewards):
         return None
-    for title, y in visible.items():
-        if title not in hunts and (not business_only or y < next_y + 137):
+    trailing = sorted(y for title, y in visible.items() if title not in hunts)
+    if business_only:
+        return hunts if all(y >= next_y + 137 for y in trailing) else None
+    for y in trailing:
+        while any(abs(rows.get(title, 0) - next_y) <= 5 for title in rewards):
+            next_y += 144
+        if (image is None or abs(y - next_y) > 5
+                or not _field(image, entries, "0次", (1550, y - 25, 1690, y + 25))
+                or not _field(image, entries, "完成", (2070, y + 25, 2165, y + 65))):
             return None
+        next_y += 144
     return hunts
 
 

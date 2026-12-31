@@ -44,7 +44,7 @@ def resource_values(details):
 def read_hunt(image, item, details):
     title, resource, capacities, target_pattern, icon = HUNTS[item]
     entries = details["texts"]
-    compact = compact_hunt_rows(entries)
+    compact = compact_hunt_rows(entries, image=image)
     balance = resource_values(details)[resource]
     if compact is not None and title not in compact and balance == 0:
         # Only a zero balance and a positively identified replacement layout

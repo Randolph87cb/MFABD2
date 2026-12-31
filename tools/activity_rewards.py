@@ -504,20 +504,37 @@ def _activity_detail_progressed(before_texts: list[str], after_texts: list[str])
 def _activity_list_at_end(
     image: Image.Image, *, unchanged_from: Image.Image | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """A complete footer is only an end marker after a stationary swipe."""
+    """Require a complete bottom-aligned card and stable caption after a swipe."""
     texts, details = _read_texts_at(image, ACTIVITY_LIST_END_REGION)
     normalized = [_normalized_ui_text(text) for text in texts]
-    markers = ("登录加成", "登录活动")
-    candidate = len(normalized) == 1 and normalized[0] in markers
+    markers = ("登录加成", "登录活动", "pickup活动任务")
+    candidate = len(normalized) == 1 and normalized[0].lower() in markers
+    edges = _activity_bottom_card_edges(image) if candidate else []
+    aligned = bool(edges) and min(edges) >= .60
     previous = []
-    if candidate and unchanged_from is not None:
+    if aligned and unchanged_from is not None and min(_activity_bottom_card_edges(unchanged_from)) >= .60:
         before_texts, _ = _read_texts_at(unchanged_from, ACTIVITY_LIST_END_REGION)
         previous = [_normalized_ui_text(text) for text in before_texts]
-    found = candidate and normalized == previous
+    found = aligned and normalized == previous
     return found, {**details, "region": ACTIVITY_LIST_END_REGION,
                    "markers": markers, "normalized_texts": normalized,
-                   "footer_candidate": candidate, "stationary_swipe": unchanged_from is not None,
+                   "footer_candidate": candidate, "bottom_card_edges": edges,
+                   "stationary_swipe": unchanged_from is not None,
                    "previous_footer": previous}
+
+
+def _activity_bottom_card_edges(image: Image.Image) -> list[float]:
+    # The lower edge of the previous card, the last card's upper edge and
+    # its lower edge must all be visible. A clipped card can inherit the
+    # viewport's lower edge but won't have the corresponding full-card gap.
+    left, right = (round(image.width * x) for x in (.172, .265))
+    bands = []
+    for y in (.658, .675, .756):
+        top, bottom = (round(image.height * edge) for edge in (y - .004, y + .004))
+        pixels = np.asarray(image.crop((left, top, right, bottom)).convert("RGB"), dtype=np.int16)
+        edges = np.max(np.abs(np.diff(pixels, axis=0)), axis=2) > 15
+        bands.append(float(edges.mean(axis=1).max()) if edges.size else 0.0)
+    return bands
 
 
 def _read_activity_card_identity(
@@ -1939,12 +1956,17 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
         before_identity = _activity_list_identity(image)
         before_scroll = image.copy()
         before_path = logger.save_image(before_scroll, f"scroll-{cycle}-before.png")
-        for attempt in range(1, 3):
+        end_probe = False
+        for attempt in range(1, 4):
+            begin, end = SCROLL_BEGIN, SCROLL_END
+            if end_probe:
+                card_x = ACTIVITY_LIST_VISUAL_REGION[0] + ACTIVITY_LIST_VISUAL_REGION[2] / 2
+                begin, end = (card_x, begin[1]), (card_x, end[1])
             swipe_ratio_logged(
                 hwnd,
                 image,
-                SCROLL_BEGIN,
-                SCROLL_END,
+                begin,
+                end,
                 key=f"activity_list_scroll_{cycle}_attempt_{attempt}",
                 logger=logger,
                 duration=ACTIVITY_SCROLL_DURATION,
@@ -1966,13 +1988,14 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 and visual_details.get("mean_difference", float("inf")) <= 3
                 and visual_details.get("changed_fraction", float("inf")) <= .02
             )
-            unchanged_from = before_scroll if stationary else None
             # A probe at the end does not invalidate checks on cards that
             # remained in the same viewport. Movement still invalidates them.
             if not stationary:
                 deferred_cards.clear()
             after_path = logger.save_image(image, f"scroll-{cycle}-attempt-{attempt}-after.png")
-            at_end, end_details = _activity_list_at_end(image, unchanged_from=unchanged_from)
+            candidate, end_details = _activity_list_at_end(image, unchanged_from=before_scroll if stationary else None)
+            at_end = candidate and end_probe
+            unchanged_from = before_scroll if at_end else None
             logger.event(
                 action="activity_scroll_result",
                 cycle=cycle,
@@ -1985,13 +2008,16 @@ def _run_activity_rewards_impl(*, dry_run: bool, log_root: Path) -> tuple[bool, 
                 before_screenshot=str(before_path),
                 after_screenshot=str(after_path),
                 at_end=at_end,
+                end_candidate=candidate,
                 end_details=end_details,
             )
             has_unhandled_badge = any(not deferred_here(badge) for badge in next_badges)
             if not has_unhandled_badge and not progressed and not at_end:
-                if attempt < 2 and swipes < MAX_ACTIVITY_SWIPES:
+                if (attempt < 2 or (attempt < 3 and candidate)) and swipes < MAX_ACTIVITY_SWIPES:
                     logger.event(action="retry_swipe", cycle=cycle, attempt=attempt + 1,
-                                 reason="activity title confirmed but movement and end are unverified")
+                                 reason=("confirm stationary end from the card interior" if candidate else
+                                         "activity title confirmed but movement and end are unverified"))
+                    end_probe = candidate
                     before_scroll = image.copy()
                     before_identity = after_identity
                     before_path = after_path
