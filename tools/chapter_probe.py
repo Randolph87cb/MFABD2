@@ -6,18 +6,26 @@ import re
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
 import chapter_collection as chapter
 from free_gacha import RunLogger, safe_capture_client
 from open_game import find_game_window
-from reward_flow import _recognize_actionable_home, click_ratio_logged, prepare_actionable_home, wait_for_recognition
+from reward_flow import (_recognize_actionable_home, click_ratio_logged, prepare_actionable_home,
+                         wait_for_recognition, wait_for_returned_home)
 from season_activity import HOME_BALANCE_BOXES, _home_balance, recognize_season_home
 
 
 CHEST_PROGRESS_FIELDS = ("chests", "limit", "percent")
 MAP_PREVIEW_OBSTRUCTION = re.compile(r"购买|充值|补充|不足|确认|取消|自动移动|是否|无法使用|战斗区|魔法阵")
+PREVIEW_TITLES = {
+    "town": (r"安全卢戈镇", (280, 30, 510, 90)),
+    "forest": (r"战斗[IΙⅠ]卢戈森林", (275, 35, 554, 90)),
+    "depths": (r"战斗(?:Ⅱ|[IΙⅠ]{2})卢戈森林深处", (275, 35, 630, 90)),
+}
+MAP_BACK_BOX = (190, 33, 234, 88)
 
 
 def recognize_probe_map(image):
@@ -35,9 +43,14 @@ def recognize_probe_map(image):
     return True, {**details, "collected": int(count.group(1)), "limit": 3}
 
 
-def _visible_chest_progress(entries):
-    count = chapter._one(entries, r"([0-3])/3", (285, 1194, 370, 1225))
-    percent = chapter._one(entries, r"(0|[1-9][0-9]?|100)%", (645, 1170, 710, 1198))
+def _preview_field(image, entries, pattern, box, *, min_score=.95):
+    return (chapter._one(entries, pattern, box, min_score=min_score)
+            or chapter._crop_text(image, box, pattern, min_score=min_score))
+
+
+def _visible_chest_progress(image, entries):
+    count = _preview_field(image, entries, r"([0-3])/3", (285, 1194, 370, 1225))
+    percent = _preview_field(image, entries, r"(0|[1-9][0-9]?|100)%", (645, 1170, 710, 1198))
     if not (count and percent):
         return False, {"error": "missing Lugo Forest chest progress", "texts": entries}
     chests, percentage = int(count.group(1)), int(percent.group(1))
@@ -46,77 +59,99 @@ def _visible_chest_progress(entries):
     return True, {"chests": chests, "limit": 3, "percent": percentage}
 
 
-def recognize_lugo_forest_preview(image):
-    if image.size != (2304, 1296):
-        return False, {"error": "unverified client size"}
-    try:
-        entries = chapter._entries(image)
-        if any(MAP_PREVIEW_OBSTRUCTION.search(text) for _, _, text, score in entries if score >= .55):
-            return False, {"error": "unsafe or obstructing page", "texts": entries}
-        if not (
-            chapter._one(entries, r"战斗[IΙⅠ]卢戈森林", (280, 35, 557, 90), min_score=.90)
-            and chapter._one(entries, "出现风属性怪物", (603, 38, 789, 84))
-            and chapter._one(entries, "此地区没有正在进行的探索。", (1100, 90, 1430, 150))
-            and chapter._one(entries, "卢戈森林深处", (298, 591, 397, 632))
-            and chapter._one(entries, "世界地图", (1900, 1170, 2130, 1240))
-            and chapter._difference(image, "chapter-lugo-forest-map-prev", (263, 616, 290, 653)) < 8
-            and chapter._difference(image, "chapter-lugo-forest-chest", (303, 1153, 348, 1192)) < 8
-            and chapter._difference(image, "chapter-lugo-forest-path", (575, 475, 735, 602)) < 8
-        ):
-            return False, {"error": "unverified Lugo Forest preview or controls", "texts": entries}
-        return _visible_chest_progress(entries)
-    except Exception as exc:
-        return False, {"error": repr(exc)}
+def _preview_title(image, entries, area):
+    pattern, box = PREVIEW_TITLES[area]
+    return _preview_field(image, entries, pattern, box, min_score=.90)
 
 
-def recognize_lugo_forest_depths_preview(image):
+def _preview_obstruction(entries):
+    return any(MAP_PREVIEW_OBSTRUCTION.search(text) for _, _, text, score in entries if score >= .55)
+
+
+def _preview_labels(entries):
+    return (chapter._one(entries, "此地区没有正在进行的探索。", (1100, 90, 1430, 150))
+            and chapter._one(entries, "世界地图", (1900, 1170, 2130, 1240)))
+
+
+def _chapter_panel_visible(image):
+    # Check inside the viewport, away from the HUD. A panel has long, sharp
+    # edges in both directions. A straight wall or map road can have one.
+    viewport = np.asarray(image.convert("RGB").crop((390, 240, 1815, 1040)), dtype=np.int16)
+    for axis in (0, 1):
+        edges = (np.max(np.abs(np.diff(viewport, axis=axis)), axis=2) >= 16).astype(np.uint8)
+        kernel = np.ones((1, 100) if axis == 0 else (100, 1), dtype=np.uint8)
+        if not cv2.erode(edges, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0).any():
+            return False
+    return True
+
+
+def _battle_map_layout(image, entries, area):
+    if area == "forest":
+        landmark, landmark_box = "卢戈森林深处", (298, 591, 397, 632)
+        monster_box = (603, 38, 789, 84)
+        path, path_box = "chapter-lugo-forest-path", (575, 475, 735, 602)
+    else:
+        landmark, landmark_box = "卢戈河", (312, 360, 385, 405)
+        monster_box = (677, 38, 855, 84)
+        path, path_box = "chapter-lugo-forest-depths-path", (570, 365, 785, 470)
+    return (_preview_title(image, entries, area)
+            and _preview_labels(entries)
+            and chapter._one(entries, "出现风属性怪物", monster_box)
+            and chapter._one(entries, landmark, landmark_box)
+            and _matches_white_icon(image, "chapter-lugo-forest-map-prev", (263, 616, 290, 653), cutoff=225)
+            and chapter._difference(image, path, path_box) < 8)
+
+
+def _recognize_battle_preview(image, area, *, check_background):
     if image.size != (2304, 1296):
         return False, {"error": "unverified client size"}
-    if not _preview_map_background_clear(image):
+    if _chapter_panel_visible(image) or (check_background and not _preview_map_background_clear(image)):
         return False, {"error": "unsafe or obstructing page"}
     try:
         entries = chapter._entries(image)
-        if any(MAP_PREVIEW_OBSTRUCTION.search(text) for _, _, text, score in entries if score >= .55):
+        if _preview_obstruction(entries):
             return False, {"error": "unsafe or obstructing page", "texts": entries}
-        if not (
-            chapter._one(entries, "战斗(?:Ⅱ|II)卢戈森林深处", (405, 35, 535, 90))
-            and chapter._one(entries, "出现风属性怪物", (677, 38, 855, 84))
-            and chapter._one(entries, "卢戈河", (312, 360, 385, 405))
-            and chapter._one(entries, "此地区没有正在进行的探索。", (1100, 90, 1430, 150))
-            and chapter._one(entries, "世界地图", (1900, 1170, 2130, 1240))
-            and _matches_white_icon(image, "chapter-lugo-forest-map-prev", (263, 616, 290, 653), cutoff=225)
-            and chapter._difference(image, "chapter-lugo-forest-chest", (303, 1153, 348, 1192)) < 8
-            and chapter._difference(image, "chapter-lugo-forest-depths-path", (570, 365, 785, 470)) < 8
-        ):
-            return False, {"error": "unverified Lugo Forest Depths map or controls", "texts": entries}
-        return _visible_chest_progress(entries)
+        if (not _battle_map_layout(image, entries, area)
+                or chapter._difference(image, "chapter-lugo-forest-chest", (303, 1153, 348, 1192)) >= 8):
+            return False, {"error": "unverified battle preview map or controls", "texts": entries}
+        return _visible_chest_progress(image, entries)
     except Exception as exc:
         return False, {"error": repr(exc)}
 
 
-def _preview_map_background_clear(image):
+def recognize_lugo_forest_preview(image):
+    return _recognize_battle_preview(image, "forest", check_background=False)
+
+
+def recognize_lugo_forest_depths_preview(image):
+    return _recognize_battle_preview(image, "depths", check_background=True)
+
+
+def _preview_map_background_clear(image, *, turning_right=False):
     # The right panel is blurred on these three map pages. Long, sharp
     # horizontal or vertical edges there indicate an overlay even without OCR.
     background = np.asarray(image.convert("RGB").crop((1035, 250, 2260, 1090)), dtype=np.int16)
     for axis in (0, 1):
         edges = np.max(np.abs(np.diff(background, axis=axis)), axis=2) >= 16
+        if turning_right:
+            # A right-arrow click can cast particles across the panel's left edge.
+            # Exclude that small overlap only while observing a verified page turn.
+            edges[318:450, :65] = False
         if edges.sum(axis=1 - axis).max() > 25:
             return False
     return True
 
 
 def _recognize_preview_forest(image):
-    if image.size == (2304, 1296) and not _preview_map_background_clear(image):
-        return False, {"error": "unsafe or obstructing page"}
-    return recognize_lugo_forest_preview(image)
+    return _recognize_battle_preview(image, "forest", check_background=True)
 
 
 def _recognize_preview_town(image):
-    if image.size == (2304, 1296) and not _preview_map_background_clear(image):
+    if image.size == (2304, 1296) and (
+            _chapter_panel_visible(image) or not _preview_map_background_clear(image)):
         return False, {"error": "unsafe or obstructing page"}
     found, details = recognize_probe_map(image)
-    if found and any(MAP_PREVIEW_OBSTRUCTION.search(text)
-                     for _, _, text, score in details["texts"] if score >= .55):
+    if found and _preview_obstruction(details["texts"]):
         return False, {**details, "error": "unsafe or obstructing page"}
     return found, details
 
@@ -128,7 +163,21 @@ def _block_preview(frame, label, logger, details):
     raise RuntimeError(f"{label} 页面、控件或读数未确认；停止输入")
 
 
-def _preview_transition(recognize, previous, previous_reading, label, logger, *, expected=None):
+def _observe_map_turn(image, areas, *, turning_right):
+    if (image.size != (2304, 1296)
+            or not _matches_white_icon(image, "chapter-portal-map-back", MAP_BACK_BOX, cutoff=225)
+            or _chapter_panel_visible(image)
+            or not _preview_map_background_clear(image, turning_right=turning_right)):
+        return False
+    entries = chapter._entries(image)
+    return (not _preview_obstruction(entries)
+            and _preview_labels(entries)
+            and chapter._one(entries, "在战场中查看", (835, 1155, 980, 1220))
+            and any(_preview_title(image, entries, area) for area in areas))
+
+
+def _preview_transition(recognize, previous, previous_reading, label, logger, *,
+                        expected=None, map_turn=None, turning_right=False):
     reached = False
 
     def observe(frame):
@@ -137,12 +186,20 @@ def _preview_transition(recognize, previous, previous_reading, label, logger, *,
         if found and (expected is None or all(details.get(key) == value for key, value in expected.items())):
             reached = True
             return True, details
-        # Only an unchanged source can account for a delayed flip. Once the
-        # destination appeared, both readings must be of that map.
-        if not found and not reached and details.get("error") != "unsafe or obstructing page":
-            prior, prior_details = previous(frame)
-            if prior and all(prior_details.get(key) == value for key, value in previous_reading.items()):
-                return False, {}
+        # A page turn can update its header before the map drawing. Observe
+        # that partial frame without using it for progress or another click.
+        if not found and not reached:
+            error = details.get("error")
+            if error != "unsafe or obstructing page":
+                prior, prior_details = previous(frame)
+                if prior:
+                    if all(prior_details.get(key) == value for key, value in previous_reading.items()):
+                        return False, {}
+                    _block_preview(frame, label, logger, prior_details)
+            if (map_turn is not None
+                    and error in {None, "unsafe or obstructing page", "unverified battle preview map or controls"}
+                    and _observe_map_turn(frame, map_turn, turning_right=turning_right)):
+                return False, {"page_turn_in_progress": True, "map_areas": map_turn, **details}
         _block_preview(frame, label, logger, details)
 
     return observe
@@ -155,12 +212,12 @@ def run_lugo_forest_depths_preview(image, forest, *, click, two, logger):
         _block_preview(image, label, logger, {"error": "forest right arrow missing"})
     click(image, (990, 634), "lugo_forest_depths_next")
     observe = _preview_transition(recognize_lugo_forest_depths_preview, _recognize_preview_forest,
-                                  forest, label, logger)
+                                  forest, label, logger, map_turn=("forest", "depths"), turning_right=True)
     image, reading = two(observe, label, CHEST_PROGRESS_FIELDS)
     click(image, (276, 634), "lugo_forest_depths_previous")
     label = "lugo-forest-depths-restored-forest"
     observe = _preview_transition(_recognize_preview_forest, recognize_lugo_forest_depths_preview,
-                                  reading, label, logger, expected=forest)
+                                  reading, label, logger, expected=forest, map_turn=("depths", "forest"))
     image, _ = two(observe, label, CHEST_PROGRESS_FIELDS)
     logger.event(action="lugo_forest_depths_preview_readonly", area="战斗 II 卢戈森林深处",
                  visible_chest_progress=reading, forest_restored=True)
@@ -192,14 +249,16 @@ def run_lugo_forest_preview(image, town, *, click, two, logger, depths_preview=F
         if not _preview_map_background_clear(image):
             _block_preview(image, preview, logger, {"error": "obstructed town map"})
         forest_observer = _preview_transition(_recognize_preview_forest, _recognize_preview_town,
-                                              town_reading, preview, logger)
+                                              town_reading, preview, logger, map_turn=("town", "forest"),
+                                              turning_right=True)
     click(image, (990, 634), "lugo_forest_preview_next")
     image, progress = two(forest_observer, preview, CHEST_PROGRESS_FIELDS)
     town_observer = guarded(recognize_probe_map, restored_town)
     if depths_preview:
         image = run_lugo_forest_depths_preview(image, progress, click=click, two=two, logger=logger)
         town_observer = _preview_transition(_recognize_preview_town, _recognize_preview_forest,
-                                            progress, restored_town, logger, expected=town_reading)
+                                            progress, restored_town, logger, expected=town_reading,
+                                            map_turn=("forest", "town"))
     click(image, (276, 634), "lugo_forest_preview_previous")
     image, restored = two(town_observer, restored_town, town_fields)
     if (restored["collected"], restored["limit"]) != (town["collected"], town["limit"]):
@@ -509,6 +568,64 @@ def recognize_probe_return_field(image):
         return False, {"error": repr(exc)}
 
 
+def recognize_chapter_navigation(image):
+    """Recognize exits independently of the collection counts being audited."""
+    if image.size != (2304, 1296):
+        return "unknown", {}
+    try:
+        if _chapter_panel_visible(image):
+            return "unknown", {"error": "chapter viewport obstructed"}
+        if _match_town_home_icon(image):
+            found, details = recognize_probe_return_field(image)
+            if found and not _preview_obstruction(details.get("texts", ())):
+                return "town_field", {"scene": details.get("scene")}
+        if (_matches_white_icon(image, "chapter-portal-map-back", MAP_BACK_BOX, cutoff=225)
+                and _preview_map_background_clear(image)):
+            entries = chapter._entries(image)
+            if not _preview_obstruction(entries) and _preview_labels(entries):
+                if chapter._lugo_town_map_layout(image, entries):
+                    return "town_map", {}
+                for area in ("forest", "depths"):
+                    if _battle_map_layout(image, entries, area):
+                        return f"{area}_map", {}
+    except Exception as exc:
+        return "unknown", {"error": repr(exc)}
+    return "unknown", {}
+
+
+def return_from_chapter(hwnd, image, state, *, logger):
+    """Unwind a recognized map back to the field and verify the actionable home."""
+    steps = {
+        "depths_map": ((276, 634), "forest_map"),
+        "forest_map": ((276, 634), "town_map"),
+        "town_map": ((208, 60), "town_field"),
+    }
+
+    def recognize_next(frame):
+        # Foreground dialogs take precedence over chapter landmarks behind them.
+        screen_state, _ = chapter.classify_state(frame)
+        if screen_state not in {"unknown", "gacha_animation"}:
+            return False, {"state": screen_state}
+        current, details = recognize_chapter_navigation(frame)
+        return current == destination, {**details, "state": current}
+
+    while state in steps:
+        point, destination = steps[state]
+        click_ratio_logged(hwnd, image, (point[0] / 2304, point[1] / 1296),
+                           key=f"chapter_recovery_{state}", logger=logger)
+        ok, image, _ = wait_for_recognition(
+            hwnd, logger=logger, label=f"chapter-recovery-{destination}", timeout=30,
+            recognize=recognize_next)
+        if not ok:
+            return False, f"章节恢复未确认 {destination}；停止输入"
+        state = destination
+    if state != "town_field":
+        return False, "章节恢复未确认返回控件；停止输入"
+    click_ratio_logged(hwnd, image, (2157 / 2304, 68 / 1296), key="chapter_recovery_home", logger=logger)
+    ok, _, _ = wait_for_returned_home(hwnd, logger=logger, label="chapter-recovery-home")
+    return ok, "已从章节返回主页" if ok else "章节恢复未确认无遮挡主页"
+
+
 def recognize_probe_home(image):
     found, details = _recognize_actionable_home(image)
     if not found or image.size != (2304, 1296):
@@ -667,7 +784,7 @@ def run_chapter_probe_recheck(*, dry_run: bool, log_root: Path, forest_preview: 
                 image, after, click=click, two=two, logger=logger, depths_preview=visited_depths)
         if visited_depths:
             label = "lugo-forest-depths-return-field"
-            if not _matches_white_icon(image, "chapter-portal-map-back", (190, 33, 234, 88), cutoff=225):
+            if not _matches_white_icon(image, "chapter-portal-map-back", MAP_BACK_BOX, cutoff=225):
                 _block_preview(image, label, logger, {"error": "town map back control missing"})
             observe = _preview_transition(_recognize_depths_tab_source, _recognize_preview_town,
                                           {key: after[key] for key in ("collected", "limit", "state")},

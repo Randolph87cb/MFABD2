@@ -193,6 +193,75 @@ class ForestDepthsPreviewTests(unittest.TestCase):
         self.assertEqual(clicks, [("lugo_forest_depths_next", (990, 634)),
                                   ("lugo_forest_depths_previous", (276, 634))])
 
+    def test_header_change_during_page_turn_is_observation_only(self):
+        turning = self.forest.copy()
+        header = (270, 32, 880, 90)
+        turning.paste(self.depths.crop(header), header)
+        turning.paste("#00bef0", (1038, 620, 1043, 655))
+        self.assertFalse(probe.recognize_lugo_forest_depths_preview(turning)[0])
+        self.assertEqual(probe.recognize_chapter_navigation(turning)[0], "unknown")
+        clicks, error, captures, blocked = self.run_preview(
+            [turning, self.depths, self.depths, self.forest, self.forest])
+        self.assertIsNone(error)
+        self.assertEqual((len(clicks), captures, blocked), (2, 5, []))
+
+        # A larger interruption crosses the rest of the map panel.
+        turning.paste("#bfbfc7", (850, 416, 1500, 800))
+        clicks, error, captures, blocked = self.run_preview([turning, self.depths])
+        self.assertIn("停止输入", error)
+        self.assertEqual((len(clicks), captures, len(blocked)), (1, 1, 1))
+
+    def test_daily_recovery_unwinds_the_map_with_unreadable_chest_count(self):
+        unreadable = self.depths.copy()
+        unreadable.paste("black", (285, 1194, 370, 1225))
+        self.assertFalse(probe.recognize_lugo_forest_depths_preview(unreadable)[0])
+        frames = [self.forest, self.town, load("chapter-field-ready"), load("chapter-probe-home")]
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch("open_game.find_game_window", return_value=1), \
+             patch.object(daily, "safe_capture_client", return_value=unreadable), \
+             patch("reward_flow.safe_capture_client", side_effect=frames), \
+             patch.object(probe, "click_ratio_logged") as click:
+            self.assertEqual(daily.ensure_home(timeout=120, log_root=Path(temporary)),
+                             (True, "已从章节返回主页"))
+        self.assertEqual([call.kwargs["key"] for call in click.call_args_list], [
+            "chapter_recovery_depths_map", "chapter_recovery_forest_map",
+            "chapter_recovery_town_map", "chapter_recovery_home",
+        ])
+
+    def test_occluded_map_and_unverified_destination_stop_recovery(self):
+        for box in ((190, 33, 234, 88), (263, 616, 290, 653), (820, 415, 1500, 820), (420, 500, 975, 850)):
+            covered = self.depths.copy()
+            covered.paste("#34343c", box)
+            self.assertEqual(probe.recognize_chapter_navigation(covered)[0], "unknown")
+        field = load("chapter-field-ready")
+        field.paste("#34343c", (900, 430, 1400, 820))
+        self.assertEqual(probe.recognize_chapter_navigation(field)[0], "unknown")
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(probe, "wait_for_recognition", return_value=(False, self.depths, {})), \
+             patch.object(probe, "click_ratio_logged") as click:
+            ok, _ = probe.return_from_chapter(1, self.depths, "depths_map",
+                                              logger=probe.RunLogger(Path(temporary)))
+        self.assertFalse(ok)
+        self.assertEqual([call.kwargs["key"] for call in click.call_args_list], ["chapter_recovery_depths_map"])
+
+    def test_ad_over_destination_prevents_home_click(self):
+        field = load("chapter-field-ready")
+        overlay_box = (1382, 129, 1880, 388)
+        field.paste(load("home-ad-visible-menu-20261126").crop(overlay_box), overlay_box)
+
+        def inspect_destination(*args, recognize, **kwargs):
+            found, details = recognize(field)
+            self.assertFalse(found)
+            self.assertEqual(details["state"], "blocking_ad_overlay")
+            return found, field, details
+
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(probe, "wait_for_recognition", side_effect=inspect_destination), \
+             patch.object(probe, "click_ratio_logged") as click:
+            ok, _ = probe.return_from_chapter(1, self.town, "town_map", logger=probe.RunLogger(Path(temporary)))
+        self.assertFalse(ok)
+        self.assertEqual([call.kwargs["key"] for call in click.call_args_list], ["chapter_recovery_town_map"])
+
     def test_unknown_or_obscured_page_stops_before_next_input(self):
         forest = self.forest.copy()
         forest.paste("black", (977, 616, 1004, 653))

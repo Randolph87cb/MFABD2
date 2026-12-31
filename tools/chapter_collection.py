@@ -107,6 +107,14 @@ def _ground_portal_point(image):
     return (left + x + 55, top + y + 60) if error < 10 else None
 
 
+def _lugo_town_map_layout(image, entries):
+    return (_one(entries, "安全卢戈镇", (280, 30, 490, 90))
+            and _one(entries, "普通", (580, 30, 655, 90))
+            and _one(entries, "世界地图", (1900, 1170, 2130, 1240))
+            and _one(entries, "此地区没有正在进行的探索。", (1100, 90, 1430, 150))
+            and _difference(image, "chapter-town-map", (590, 720, 790, 860)) < 8)
+
+
 def recognize_chapter_page(image):
     """Only observed 2304x1296 PC layouts; unknowns never become safe skips."""
     if image.size != (2304, 1296):
@@ -133,11 +141,7 @@ def recognize_chapter_page(image):
                                 for name in ("chapter-card-one", "chapter-card-one-playing")) < 8):
                     return "chapter_card", {**details, "chapter_one_point": (320, 670 + dy)}
             return "collection", details
-        if (one("安全卢戈镇", (280, 30, 490, 90))
-                and one("普通", (580, 30, 655, 90))
-                and one("世界地图", (1900, 1170, 2130, 1240))
-                and one("此地区没有正在进行的探索。", (1100, 90, 1430, 150))
-                and _difference(image, "chapter-town-map", (590, 720, 790, 860)) < 8):
+        if _lugo_town_map_layout(image, entries):
             # Reject the nonfunctional magic-circle submenu and any other map overlay.
             if any(text in {"战斗区", "魔法阵"} for _, _, text, score in entries if score >= .55):
                 return "unknown", {**details, "error": "map submenu open"}

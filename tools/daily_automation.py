@@ -68,7 +68,7 @@ from daily_intimacy import (has_completed_intimacy_receipt, recognize_intimacy_n
                              return_from_intimacy, run_daily_intimacy)
 from adventure_route import run_adventure_route_recheck  # noqa: E402
 from chapter_collection import run_chapter_absorb  # noqa: E402
-from chapter_probe import run_chapter_probe_recheck  # noqa: E402
+from chapter_probe import recognize_chapter_navigation, return_from_chapter, run_chapter_probe_recheck  # noqa: E402
 from season_activity import recognize_season_navigation, return_from_season, run_season_battle_recheck, run_mamono_preparation_recheck  # noqa: E402
 from season_quick import run_season_quick  # noqa: E402
 from weekly_cabin import run_weekly_cabin, run_weekly_cabin_second_like, run_weekly_cabin_third_like, run_weekly_cabin_fourth_like  # noqa: E402
@@ -1135,6 +1135,16 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 path = logger.save_image(image, f"step-{step:03d}-settlement.png")
                 logger.event(action="settlement_recovery", details=settlement_details, screenshot=str(path))
                 return return_from_settlement(hwnd, image, logger=logger)
+        if state in {"unknown", "gacha_animation"}:
+            chapter_state, chapter_details = recognize_chapter_navigation(image)
+            if chapter_state != "unknown":
+                path = logger.save_image(image, f"step-{step:03d}-chapter-{chapter_state}.png")
+                logger.event(action="chapter_recovery", state=chapter_state, details=chapter_details,
+                             screenshot=str(path))
+                ok, reason = return_from_chapter(hwnd, image, chapter_state, logger=logger)
+                if not ok:
+                    logger.failure(reason)
+                return ok, reason
         if state in {"unknown", "blocking_ad_overlay", "home_overlay", "gacha_animation"}:
             intimacy_state = recognize_intimacy_navigation(image)
             if intimacy_state == "blocked":

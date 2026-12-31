@@ -56,6 +56,24 @@ class HuntTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capacity"):
             s.resource_values({"resources": ("1", "181/180", "60/60")})
 
+    def test_merged_cost_is_reread_to_the_right_of_the_verified_icon(self):
+        for name, item, merged, expected in (
+            ("cave-max", "crystal_cave", "à60", 60),
+            ("max", "hunting_ground", "图标180", 180),
+        ):
+            with self.subTest(item=item):
+                image = Image.open(FIXTURES / f"settlement-hunt-{name}-2304x1296.png").convert("RGB")
+                _, details = recognize_settlement_page(image)
+                details["texts"] = [(x, y, merged if 2080 <= x <= 2165 and text == str(expected) else text, score)
+                                    for x, y, text, score in details["texts"]]
+                row = s.read_hunt(image, item, details)
+                self.assertEqual(row["cost"], expected)
+                s.verify_free_max((image, details, row), (image, details, row))
+                _, y = row["point"]
+                image.paste("#ddd9cf", (2111, y - 35, 2158, y - 6))
+                with self.assertRaisesRegex(ValueError, "complete hunt cost"):
+                    s.read_hunt(image, item, details)
+
     def test_known_current_caps_and_carry_over_are_distinct_from_unknown_caps(self):
         self.assertEqual(s.resource_values({"resources": ("1", "180/90", "120/120")}), (1, 180, 120))
         for rice, torch in (("180/91", "120/120"), ("181/90", "0/60"), ("0/180", "121/120"), ("180/180", "61/60")):

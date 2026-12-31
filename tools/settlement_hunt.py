@@ -79,16 +79,24 @@ def read_hunt(image, item, details):
         return {**result, "status": "exhausted"}
     if quantity == 0:
         return {**result, "status": "unselected"}
-    if (action.group() != "狩猎" or cost is None or int(cost.group()) != quantity * 6
-            or int(cost.group()) > balance or quantity > max(capacities) // 6):
+    if (action.group() != "狩猎" or quantity * 6 > balance
+            or quantity > max(capacities) // 6):
         raise ValueError("cost/count exceeds verified free resource; no input")
     with Image.open(Path(__file__).parent / f"assets/settlement-{icon}-icon.png") as source:
         template = np.asarray(source.convert("RGB"))
     region = np.asarray(image.convert("RGB").crop((2070, y - 8, 2140, y + 34)))
-    score = float(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED).max())
+    _, score, _, (icon_x, _) = cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))
     if not score >= .96:
         raise ValueError("cost resource icon unknown; no input")
-    return {**result, "status": "ready", "icon_score": score}
+    if cost is None:
+        # The icon can be read as part of the number. Re-read only its right side.
+        digits = (2070 + icon_x + template.shape[1] + 8, y - 10, 2165, y + 25)
+        cost = _field(image, (), r"0|[1-9]\d{0,2}", digits)
+    if cost is None:
+        raise ValueError("complete hunt cost not verified; no input")
+    if int(cost.group()) != quantity * 6:
+        raise ValueError("cost/count exceeds verified free resource; no input")
+    return {**result, "cost": int(cost.group()), "status": "ready", "icon_score": score}
 
 
 def sample_hunt(hwnd, logger, item, label):
