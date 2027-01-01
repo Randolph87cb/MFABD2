@@ -105,6 +105,7 @@ GOOGLE_SIGN_IN_CLICK = (0.725, 0.560)
 GOOGLE_ACCOUNT_CLICK = (0.560, 0.460)
 DOWNLOAD_CONFIRM_CLICK = (0.548, 0.725)
 STARTUP_PROMOTION_TRANSITION_MIN_DIFF = 12.0
+STARTUP_PROMOTION_UNVERIFIED_STATES = {"unknown", "ambiguous_home", "gacha_animation", "gacha_result", "loading"}
 DAILY_READY_STATES = {
     "real_home",
     "home_overlay",
@@ -586,10 +587,10 @@ def classify_daily_entry_context(
         and details.get("classification_rule") == "bright_scene"
     ):
         return (
-            "entry_screen",
+            "loading",
             details,
-            "startup_promotion",
-            {"source": "bright_startup_promotion", "text": text_details},
+            "unknown",
+            {"source": "unverified_bright_scene", "text": text_details},
         )
     if state not in {"unknown", "gacha_animation"}:
         return state, details, "unknown", {"source": "deferred", "text": text_details}
@@ -670,12 +671,20 @@ def startup_promotion_transition_succeeded(
     before: Any,
     next_state: str,
     after: Any,
+    *,
+    logger: RunLogger | None = None,
 ) -> bool:
-    return (
-        next_state
-        in {"real_home", "home_overlay", "blocking_ad_overlay", "plaza", "loading"}
-        or _mean_region_difference(before, after)
-        >= STARTUP_PROMOTION_TRANSITION_MIN_DIFF
+    if next_state in {"real_home", "home_overlay", "blocking_ad_overlay", "plaza", "arena_lobby"}:
+        return True
+    if next_state not in STARTUP_PROMOTION_UNVERIFIED_STATES:
+        return False
+    entry_state, details = recognize_entry_status(after)
+    if entry_state == "age_verification_required" and logger is not None:
+        stop_for_age_verification(logger, image=after, details=details["verification"])
+    if entry_state == "download_waiting":
+        return True
+    return entry_state == "startup_promotion" and (
+        _mean_region_difference(before, after) >= STARTUP_PROMOTION_TRANSITION_MIN_DIFF
     )
 
 
@@ -1013,7 +1022,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         if entry_state == "startup_promotion":
             promotion_clicks += 1
             promotion_before = image.copy()
-            ok, next_state, _next_image, reason = click_with_fixed_retry(
+            ok, next_state, next_image, reason = click_with_fixed_retry(
                 hwnd,
                 image,
                 "startup_promotion",
@@ -1021,15 +1030,25 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                     promotion_before,
                     next_state,
                     next_image,
+                    logger=logger,
                 ),
                 description="advance startup promotion",
                 dry_run=False,
                 logger=logger,
                 attempts=1,
+                wait_on_unknown_transition=True,
+                wait_on_transition_states=("gacha_animation", "gacha_result"),
+                wait_deadline=wait_limit,
             )
             if ok:
-                touch_screen_seen = True
                 last_progress_at = time.monotonic()
+                if (
+                    next_state in STARTUP_PROMOTION_UNVERIFIED_STATES
+                    and recognize_entry_status(next_image)[0] == "download_waiting"
+                ):
+                    wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
+                else:
+                    touch_screen_seen = True
                 logger.event(
                     action="progress",
                     reason="verified_promotion_advance",
@@ -1434,7 +1453,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
 
         if state == "startup_promotion":
             verify = lambda next_state, next_image: startup_promotion_transition_succeeded(
-                promotion_before, next_state, next_image,
+                promotion_before, next_state, next_image, logger=logger,
             )
         elif state in {"home_overlay", "blocking_ad_overlay"}:
             verify = lambda next_state, next_image: overlay_transition_succeeded(
@@ -1468,6 +1487,8 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             verify_timeout=timeout if state == "plaza" else 20.0,
             attempts=1 if arena_notice or state in {"plaza", "startup_promotion"} else 2,
             wait_on_unknown_transition=True,
+            wait_on_transition_states=("gacha_animation", "gacha_result") if key == "startup_promotion" else (),
+            wait_deadline=wait_limit if key == "startup_promotion" else None,
         )
         if not ok:
             if next_image is not None:

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import daily_automation as daily
@@ -36,6 +36,8 @@ class StartupAgeVerificationTests(unittest.TestCase):
     def test_download_to_age_verification_records_start_failure_without_input(self) -> None:
         with Image.open(FIXTURES / "entry-downloading-v2318-2048x1128.png") as image:
             download = image.convert("RGB")
+        splash = Image.new("RGB", (2000, 1000), "white")
+        ImageDraw.Draw(splash).rectangle((800, 250, 1000, 750), fill="black")
         with (
             tempfile.TemporaryDirectory() as temporary,
             patch.object(daily.os, "chdir"),
@@ -45,7 +47,7 @@ class StartupAgeVerificationTests(unittest.TestCase):
             patch.object(daily, "open_game", return_value=123),
             patch.object(daily, "mute_game_audio", return_value=True),
             patch.object(daily.time, "sleep"),
-            patch.object(daily, "safe_capture_client", side_effect=[download, self.verification]),
+            patch.object(daily, "safe_capture_client", side_effect=[download, splash, self.verification]),
             patch.object(daily, "_click_logged_ratio") as click,
             patch.object(daily, "click_with_fixed_retry") as click_retry,
             patch("builtins.print"),
@@ -65,9 +67,32 @@ class StartupAgeVerificationTests(unittest.TestCase):
         self.assertEqual(report["statuses"]["quick_hunt"], "pending")
         self.assertEqual(report["receipt_blocked"], [])
         self.assertEqual([event["entry_state"] for event in observations],
-                         ["download_waiting", "age_verification_required"])
+                         ["download_waiting", "unknown", "age_verification_required"])
         click.assert_not_called()
         click_retry.assert_not_called()
+
+    def test_promotion_to_age_verification_does_not_confirm_startup_progress(self) -> None:
+        with Image.open(FIXTURES / "startup-pickup-promotion-2304x1296.png") as image:
+            promotion = image.convert("RGB")
+
+        def verify_navigation(_hwnd, _image, _key, *, verify, **_kwargs):
+            verify("loading", self.verification)
+            self.fail("the age modal must interrupt transition observation")
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(daily, "find_game_window", return_value=None),
+            patch.object(daily, "open_game", return_value=123),
+            patch.object(daily, "mute_game_audio", return_value=True),
+            patch.object(daily, "safe_capture_client", return_value=promotion),
+            patch.object(daily, "click_with_fixed_retry", side_effect=verify_navigation) as click,
+            patch("builtins.print"),
+        ):
+            root = Path(temporary)
+            with self.assertRaises(daily.AgeVerificationRequired):
+                daily.enter_game_logged(timeout=240, log_root=root)
+            self.assertTrue((root / "age-verification.png").is_file())
+        click.assert_called_once()
 
     def test_home_recovery_stops_before_return_controls_on_age_verification(self) -> None:
         with (

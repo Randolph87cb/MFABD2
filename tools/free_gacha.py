@@ -1317,17 +1317,23 @@ def click_with_fixed_retry(
     attempts: int = 2,
     wait_on_unknown_transition: bool = False,
     extend_on_visual_progress: bool = False,
+    wait_on_transition_states: tuple[str, ...] = (),
+    wait_deadline: float | None = None,
 ) -> tuple[bool, str, Image.Image, str]:
     current_image = image
     source_state, _ = classify_state(image)
     current_state = source_state
     for attempt in range(1, attempts + 1):
+        if wait_deadline is not None and time.monotonic() >= wait_deadline:
+            return False, current_state, current_image, f"{description} reached its wait limit"
         _click_ratio(hwnd, current_image, key, dry_run=dry_run, logger=logger, attempt=attempt)
         if dry_run:
             return True, current_state, current_image, f"dry-run planned {description}"
 
         started = time.monotonic()
         limit = started + MAX_NON_DOWNLOAD_WAIT
+        if wait_deadline is not None:
+            limit = min(limit, wait_deadline)
         deadline = min(started + verify_timeout, limit)
         poll = AdaptivePoll()
         sample = 0
@@ -1347,6 +1353,8 @@ def click_with_fixed_retry(
                 next_check_seconds=delay,
             )
             time.sleep(delay)
+            if wait_deadline is not None and time.monotonic() >= wait_deadline:
+                break
             sample += 1
             current_image = safe_capture_client(hwnd, logger=logger)
             current_state, details = classify_state(current_image)
@@ -1396,7 +1404,9 @@ def click_with_fixed_retry(
             if current_state in LOADING_STATES:
                 deadline = min(time.monotonic() + verify_timeout, limit)
                 continue
-            if current_state in {"unknown", "ambiguous_home"} and wait_on_unknown_transition:
+            if current_state in wait_on_transition_states or (
+                wait_on_unknown_transition and current_state in {"unknown", "ambiguous_home"}
+            ):
                 logger.event(
                     action="wait_unknown_transition",
                     key=key,

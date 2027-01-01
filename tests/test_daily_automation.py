@@ -1839,21 +1839,21 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
 
         self.assertEqual(state, "startup_promotion")
 
-    def test_bright_promotional_screen_is_actionable_during_entry(self) -> None:
+    def test_brightness_alone_only_allows_observation_during_entry(self) -> None:
         image = Image.new("RGB", (2000, 1000), "white")
         ImageDraw.Draw(image).rectangle((800, 250, 1000, 750), fill="black")
 
         state, details, entry_state, entry_details = classify_daily_entry_context(image)
 
-        self.assertEqual(state, "entry_screen")
+        self.assertEqual(state, "loading")
         self.assertEqual(details["classification_rule"], "bright_scene")
-        self.assertEqual(entry_state, "startup_promotion")
-        self.assertEqual(entry_details["source"], "bright_startup_promotion")
+        self.assertEqual(entry_state, "unknown")
+        self.assertEqual(entry_details["source"], "unverified_bright_scene")
 
     def test_startup_promotion_click_reuses_the_entry_safe_point(self) -> None:
         self.assertEqual(CLICK_POINTS["startup_promotion"], TOUCH_CLICK)
 
-    def test_startup_promotion_requires_a_meaningful_visual_change(self) -> None:
+    def test_startup_promotion_rejects_unrecognized_visual_change(self) -> None:
         before = Image.new("RGB", (2000, 1000), "white")
         ImageDraw.Draw(before).rectangle((800, 250, 1000, 750), fill="black")
         after = Image.new("RGB", before.size, "black")
@@ -1865,13 +1865,9 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
                 before.copy(),
             )
         )
-        self.assertTrue(
-            startup_promotion_transition_succeeded(
-                before,
-                "gacha_animation",
-                after,
-            )
-        )
+        for state in ("gacha_animation", "loading"):
+            with self.subTest(state=state):
+                self.assertFalse(startup_promotion_transition_succeeded(before, state, after))
 
     @patch("daily_automation.set_mute", return_value=2)
     def test_game_audio_mute_records_active_sessions(self, set_mute: MagicMock) -> None:
@@ -3064,7 +3060,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
             ),
             patch(
                 "daily_automation.click_with_fixed_retry",
-                return_value=(True, "loading", image, "advanced promotion"),
+                return_value=(True, "arena_lobby", image, "advanced promotion"),
             ),
         ):
             ok, reason = enter_game_logged(
