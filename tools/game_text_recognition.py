@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any
@@ -407,6 +408,21 @@ ENTRY_STATUS_LABEL_GROUPS = {
             "使用其他账号",
         ),
     },
+}
+
+ENTRY_DOWNLOAD_LABEL_GROUPS = {
+    "download_status": GAME_LOADING_LABEL_GROUPS["download_status"],
+    "download_percent": {
+        "region": (0.84, 0.84, 0.14, 0.115),
+        "ocr_width": 480,
+        "labels": (),
+    },
+}
+
+AGE_VERIFICATION_LABEL_GROUPS = {
+    "title": {"region": (0.37, 0.29, 0.26, 0.075), "ocr_width": 680, "labels": ()},
+    "prompt": {"region": (0.37, 0.465, 0.26, 0.065), "ocr_width": 680, "labels": ()},
+    "confirm": {"region": (0.41, 0.63, 0.18, 0.09), "ocr_width": 550, "labels": ()},
 }
 
 RETURN_HOME_LABEL_GROUPS = {
@@ -1348,11 +1364,47 @@ def recognize_terms_agreement_labels(
     }
 
 
+def recognize_age_verification(
+    image: Image.Image, candidate_texts: Iterable[str],
+) -> tuple[bool, dict[str, Any]]:
+    """Confirm the foreground dialog using three independently cropped rows."""
+    if not any(
+        marker in _normalize_text(text)
+        for text in candidate_texts
+        for marker in ("确认年龄", "出生日期")
+    ):
+        return False, {}
+    texts, _, error = _recognize_label_groups(image, AGE_VERIFICATION_LABEL_GROUPS)
+    if error is not None:
+        return False, error
+    confirmed = (
+        any("确认年龄" in _normalize_text(text) for text in texts["title"])
+        and any("出生日期" in _normalize_text(text) for text in texts["prompt"])
+        and any(_normalize_text(text) == "确认" for text in texts["confirm"])
+    )
+    return confirmed, {"texts": texts}
+
+
+def _download_percentages(texts: Iterable[str]) -> set[str]:
+    compact = (re.sub(r"\s+", "", text) for text in texts)
+    return {text for text in compact if re.fullmatch(r"\d{1,3}(?:\.\d+)?%", text)}
+
+
 def recognize_entry_status(image: Image.Image) -> tuple[str, dict[str, Any]]:
     """Recognize actionable and waiting states on the title/download screen."""
     grouped_texts, matches, error = _recognize_label_groups(image, ENTRY_STATUS_LABEL_GROUPS)
     if error is not None:
         return "unknown", error
+
+    age_verification, verification_details = recognize_age_verification(
+        image, (text for texts in grouped_texts.values() for text in texts),
+    )
+    if age_verification:
+        return "age_verification_required", {
+            "available": True,
+            "state": "age_verification_required",
+            "verification": verification_details,
+        }
 
     maintenance = maintenance_notice(grouped_texts.get("maintenance_notice", []))
     if maintenance is not None:
@@ -1366,11 +1418,6 @@ def recognize_entry_status(image: Image.Image) -> tuple[str, dict[str, Any]]:
 
     normalized = [
         _normalize_text(text)
-        for texts in grouped_texts.values()
-        for text in texts
-    ]
-    compact_texts = [
-        re.sub(r"\s+", "", text)
         for texts in grouped_texts.values()
         for text in texts
     ]
@@ -1440,24 +1487,25 @@ def recognize_entry_status(image: Image.Image) -> tuple[str, dict[str, Any]]:
         for text in confirm_texts
     ):
         state = "download_confirmation"
-    elif any(
-        marker in text
-        for text in normalized
-        for marker in ("正在确认下载容量", "正在下载", "下载中", "检查更新")
-    ):
-        state = "download_waiting"
-    elif any(
-        text.startswith("下载") and any(character.isdigit() for character in text)
-        for text in normalized
-    ):
-        state = "download_waiting"
-    elif any(
-        re.fullmatch(r"\d{1,3}(?:\.\d+)?%", text)
-        for text in compact_texts
-    ):
+    elif any(marker in text for text in normalized for marker in ("正在确认下载容量", "检查更新")):
         state = "startup_waiting"
     else:
-        state = "unknown"
+        download_texts, download_matches, _ = _recognize_label_groups(image, ENTRY_DOWNLOAD_LABEL_GROUPS)
+        grouped_texts.update(download_texts)
+        matches.update(download_matches)
+        download_labels = ENTRY_DOWNLOAD_LABEL_GROUPS["download_status"]["labels"]
+        has_download_status = any(
+            _normalize_text(text) in download_labels for text in download_texts.get("download_status", [])
+        )
+        percentages = _download_percentages(download_texts.get("download_percent", []))
+        if has_download_status and len(percentages) == 1 and all(float(text[:-1]) <= 100 for text in percentages):
+            state = "download_waiting"
+        elif has_download_status or _download_percentages(
+            text for texts in grouped_texts.values() for text in texts
+        ):
+            state = "startup_waiting"
+        else:
+            state = "unknown"
     return state, {
         "available": True,
         "texts": grouped_texts,

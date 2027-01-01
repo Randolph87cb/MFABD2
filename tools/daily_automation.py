@@ -41,6 +41,7 @@ from free_gacha import (  # noqa: E402
     safe_capture_client,
 )
 from game_text_recognition import (  # noqa: E402
+    recognize_age_verification,
     recognize_arena_season_reward,
     recognize_entry_status,
     recognize_return_home_control,
@@ -188,6 +189,22 @@ class DailyRunError(RuntimeError):
     def __init__(self, reason, *, repairable=True):
         super().__init__(reason)
         self.repairable = repairable
+
+
+class AgeVerificationRequired(RuntimeError):
+    """The client is blocked on an age verification the player must complete."""
+
+
+def stop_for_age_verification(
+    logger: RunLogger, *, image: Image.Image | None = None, details: dict[str, Any] | None = None,
+) -> None:
+    if image is not None:
+        path = logger.save_image(image, "age-verification.png")
+        logger.event(action="age_verification_required", details=details, screenshot=str(path))
+    reason = "游戏要求确认年龄，请在客户端手动完成年龄验证后正常续跑"
+    logger.failure(reason)
+    raise AgeVerificationRequired(reason)
+
 
 class SingleInstance:
     """Prevent concurrent scheduled and manually forced runs."""
@@ -722,6 +739,11 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
     iap_error_acknowledged = False
     arena_notices_dismissed = set()
     poll = AdaptivePoll()
+
+    def wait_for_next_frame() -> None:
+        remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+        time.sleep(poll.next_delay(remaining=remaining))
+
     while time.monotonic() < min(last_progress_at + timeout, wait_limit):
         if not audio_muted and time.monotonic() >= next_mute_attempt:
             mute_attempt += 1
@@ -770,6 +792,9 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             entry_details=entry_details,
         )
 
+        if entry_state == "age_verification_required":
+            stop_for_age_verification(logger)
+
         if entry_state == "startup_iap_error":
             if iap_error_acknowledged:
                 reason = "NoProductsAvailable initialization error persisted after confirmation; no repeated input"
@@ -782,7 +807,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             iap_error_acknowledged = True
             last_progress_at = time.monotonic()
             poll.reset()
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
 
         if entry_state == "maintenance":
@@ -805,7 +830,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                     reason="Google sign-in was selected; waiting for authentication",
                     screenshot=str(path),
                 )
-                time.sleep(poll.next_delay())
+                wait_for_next_frame()
                 continue
             _click_logged_ratio(
                 hwnd,
@@ -823,7 +848,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 reason="google_sign_in_selected",
                 stall_timeout=timeout,
             )
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
 
         if entry_state == "google_account_selection":
@@ -833,7 +858,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                     reason="Google account was selected; waiting for authentication",
                     screenshot=str(path),
                 )
-                time.sleep(poll.next_delay())
+                wait_for_next_frame()
                 continue
             _click_logged_ratio(
                 hwnd,
@@ -851,7 +876,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 reason="google_account_selected",
                 stall_timeout=timeout,
             )
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
 
         if entry_state == "touch_ready":
@@ -919,7 +944,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                     state=state,
                     reason="game is ready but its audio session is not muted yet",
                 )
-                time.sleep(poll.next_delay())
+                wait_for_next_frame()
                 continue
             reason = f"game is ready at state={state}"
             logger.event(action="stop", result="success", reason=reason)
@@ -932,7 +957,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 reason="cold launch has not shown Touch To Start yet",
                 screenshot=str(path),
             )
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if state == "terms_agreement":
             terms_agreement_attempts += 1
@@ -948,7 +973,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 logger=logger,
                 attempt=terms_agreement_attempts,
             )
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             ok, next_state, _next_image, reason = click_with_fixed_retry(
                 hwnd,
                 image,
@@ -979,11 +1004,11 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             last_progress_at = time.monotonic()
             wait_limit = last_progress_at + MAX_NON_DOWNLOAD_WAIT
             logger.event(action="wait_entry_download", screenshot=str(path), entry_details=entry_details)
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if state == "loading":
             last_progress_at = time.monotonic()
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if entry_state == "startup_promotion":
             promotion_clicks += 1
@@ -1030,7 +1055,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 screenshot=str(path),
                 entry_details=entry_details,
             )
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if entry_state == "download_confirmation":
             download_confirm_attempts += 1
@@ -1047,14 +1072,14 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 attempt=download_confirm_attempts,
             )
             poll.reset()
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if entry_state == "touch_ready":
             download_confirm_attempts = 0
             touch_attempt += 1
             _click_touch(hwnd, image, logger=logger, attempt=touch_attempt)
             poll.reset()
-            time.sleep(poll.next_delay())
+            wait_for_next_frame()
             continue
         if state == "returnable_scene":
             ok, _next_state, _next_image, reason = click_with_fixed_retry(
@@ -1094,7 +1119,7 @@ def enter_game_logged(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             reason="startup or login screen is not actionable yet",
             screenshot=str(path),
         )
-        time.sleep(poll.next_delay())
+        wait_for_next_frame()
 
     reason = (
         f"game entry exceeded {MAX_NON_DOWNLOAD_WAIT:.0f}s without reaching the scene or a verified download"
@@ -1129,6 +1154,10 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         step += 1
         image = safe_capture_client(hwnd, logger=logger)
         state, details = classify_state(image)
+        loading_title = details.get("game_loading_text", {}).get("texts", {}).get("title", [])
+        age_verification, verification_details = recognize_age_verification(image, loading_title)
+        if age_verification:
+            stop_for_age_verification(logger, image=image, details=verification_details)
         if state not in {"real_home", "network_timeout"}:
             settlement_state, settlement_details = recognize_settlement_page(image)
             if settlement_state in {"daily", "challenge"}:
@@ -1271,7 +1300,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
         if state == "loading":
             loading_transition_pending = True
             last_progress_at = time.monotonic()
-            time.sleep(poll.next_delay())
+            time.sleep(poll.next_delay(remaining=min(timeout, wait_limit - last_progress_at)))
             continue
         if loading_transition_pending and state in {"unknown", "gacha_animation"}:
             logger.event(
@@ -1280,7 +1309,8 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
                 reason="waiting for the post-loading promotion transition to finish",
                 screenshot=str(path),
             )
-            time.sleep(poll.next_delay())
+            remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+            time.sleep(poll.next_delay(remaining=remaining))
             continue
         loading_transition_pending = False
 
@@ -1394,7 +1424,8 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             # never grants permission to dismiss or skip an unknown page.
             logger.event(action="wait_unrecognized_transition", state=state,
                          screenshot=str(path))
-            time.sleep(poll.next_delay())
+            remaining = min(last_progress_at + timeout, wait_limit) - time.monotonic()
+            time.sleep(poll.next_delay(remaining=remaining))
             continue
         else:
             reason = f"cannot safely return home from state={state}"
@@ -1426,7 +1457,7 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
 
         if arena_notice:
             arena_notices_dismissed.add(state)
-        ok, next_state, _next_image, reason = click_with_fixed_retry(
+        ok, next_state, next_image, reason = click_with_fixed_retry(
             hwnd,
             image,
             key,
@@ -1439,6 +1470,10 @@ def ensure_home(*, timeout: float, log_root: Path) -> tuple[bool, str]:
             wait_on_unknown_transition=True,
         )
         if not ok:
+            if next_image is not None:
+                entry_state, entry_details = recognize_entry_status(next_image)
+                if entry_state == "age_verification_required":
+                    stop_for_age_verification(logger, image=next_image, details=entry_details["verification"])
             logger.failure(reason)
             return False, reason
         last_progress_at = time.monotonic()
@@ -1474,6 +1509,9 @@ def _require_phase(
     try:
         ok, reason = operation(log_root=log_root)
     except MaintenanceDeferred:
+        raise
+    except AgeVerificationRequired as exc:
+        master.event(stage, "error", str(exc), log_root=str(log_root))
         raise
     except LauncherUpdateRequired as exc:
         master.event(stage, "error", "官方启动器更新停在管理员权限请求，需在交互桌面完成更新",
@@ -1947,7 +1985,7 @@ def run_daily(
             except Exception as exc:
                 store.mark_failed(phase_id, str(exc), repairable=getattr(exc, "repairable", True))
                 failures[phase_id] = str(exc)
-                stops_run = phase_id == "start" or force_phase is not None
+                stops_run = phase_id == "start" or force_phase is not None or isinstance(exc, AgeVerificationRequired)
                 message = ("阶段失败已记录，当前运行停止并保留现场" if stops_run
                            else "阶段失败已记录，将恢复主页后继续后续独立阶段")
                 master.event(phase_id, "error", message,
@@ -2001,6 +2039,7 @@ def run_daily(
         master.summary(
             result="failed",
             launcher_update_required=isinstance(exc, LauncherUpdateRequired),
+            age_verification_required=isinstance(exc, AgeVerificationRequired),
             reason=reason,
             failures=failures,
             completed_phases=completed_phases,

@@ -1201,8 +1201,8 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         image = Image.new("RGB", (100, 60))
         clock = [0.0]
 
-        def sleep(_seconds):
-            clock[0] += 100
+        def sleep(seconds):
+            clock[0] += seconds
 
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -1213,6 +1213,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
             patch("daily_automation.safe_capture_client", return_value=image),
             patch("daily_automation.classify_state", return_value=("loading", {})),
             patch("daily_automation.recognize_settlement_page", return_value=("unknown", {})),
+            patch("daily_automation.recognize_activity_navigation", return_value=(False, {})),
             patch("daily_automation.click_with_fixed_retry") as click,
         ):
             ok, reason = ensure_home(timeout=120, log_root=Path(temporary))
@@ -1223,28 +1224,39 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
 
     def test_only_verified_download_can_extend_entry_past_ten_minutes(self):
         image = Image.new("RGB", (100, 60))
-        for entry_state, expected in (("download_waiting", True), ("startup_waiting", False)):
-            with self.subTest(entry_state=entry_state), tempfile.TemporaryDirectory() as temporary:
+        for state, entry_state, scene_after, window, expected in (
+            ("entry_screen", "download_waiting", 620, 123, True),
+            ("entry_screen", "startup_waiting", 620, 123, False),
+            ("loading", "unknown", 620, 123, False),
+            ("entry_screen", "startup_waiting", 595, None, False),
+        ):
+            with self.subTest(state=state, entry_state=entry_state, window=window), tempfile.TemporaryDirectory() as temporary:
                 clock = [0.0]
-                contexts = iter([("loading", {}, entry_state, {})] * 7
-                                + [("real_home", {}, "unknown", {})])
 
-                def sleep(_seconds):
-                    clock[0] += 100
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                def classify(_image):
+                    if clock[0] >= scene_after:
+                        return "real_home", {}, "unknown", {}
+                    return state, {}, entry_state, {}
 
                 with (
                     patch("builtins.print"),
-                    patch("daily_automation.find_game_window", return_value=123),
+                    patch("daily_automation.find_game_window", return_value=window),
                     patch("daily_automation.open_game", return_value=123),
                     patch("daily_automation.mute_game_audio", return_value=True),
                     patch("daily_automation.time.monotonic", side_effect=lambda: clock[0]),
                     patch("daily_automation.time.sleep", side_effect=sleep),
                     patch("daily_automation.safe_capture_client", return_value=image),
-                    patch("daily_automation.classify_daily_entry_context", side_effect=lambda _: next(contexts)),
+                    patch("daily_automation.classify_daily_entry_context", side_effect=classify),
                 ):
                     ok, reason = enter_game_logged(timeout=240, log_root=Path(temporary))
                 self.assertEqual(ok, expected, reason)
-                self.assertEqual(clock[0], 700 if expected else 600)
+                if expected:
+                    self.assertGreaterEqual(clock[0], scene_after)
+                else:
+                    self.assertEqual(clock[0], 600)
 
     @patch("daily_settlement.batch_covers", new=lambda _item: False)
     def test_gacha_entry_retries_despite_home_animation_and_remains_bounded(self) -> None:
@@ -3474,7 +3486,7 @@ class DailyAutomationEntryRecognitionTests(unittest.TestCase):
         with Image.open(FIXTURES / "entry-loading-capacity-v2318.png") as image:
             state, details = recognize_daily_entry_state(image)
 
-        self.assertEqual(state, "download_waiting")
+        self.assertEqual(state, "startup_waiting")
         self.assertEqual(details["source"], "ocr")
 
     def test_download_dialog_button_overrides_capacity_progress_text(self) -> None:

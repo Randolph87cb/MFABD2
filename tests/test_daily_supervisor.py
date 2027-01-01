@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from itertools import product
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -105,15 +106,20 @@ class DailySupervisorTests(unittest.TestCase):
                     notify.assert_not_called()
                     self.assertEqual(result, 2)
 
-    def test_launcher_update_deferral_requires_current_failure_evidence_and_cleanup(self) -> None:
-        for marker, fresh, cleanup, defer in (
+    def test_manual_deferral_requires_current_failure_evidence_and_cleanup(self) -> None:
+        blockers = (
+            ("launcher_update_required", "repair_deferred_launcher_update"),
+            ("age_verification_required", "repair_deferred_age_verification"),
+        )
+        outcomes = (
             (True, True, True, True),
             (True, False, True, False),
             (False, True, True, False),
             (True, True, False, False),
-        ):
+        )
+        for (flag, event), (marker, fresh, cleanup, defer) in product(blockers, outcomes):
             with (
-                self.subTest(marker=marker, fresh=fresh, cleanup=cleanup),
+                self.subTest(flag=flag, marker=marker, fresh=fresh, cleanup=cleanup),
                 tempfile.TemporaryDirectory() as temporary,
                 patch("daily_supervisor.git_status", return_value=(True, "")),
                 patch("daily_supervisor.reference_is_ready", return_value=(True, "")),
@@ -127,8 +133,8 @@ class DailySupervisorTests(unittest.TestCase):
                 root = Path(temporary)
                 summary = root / "logs/daily/current/run/summary.json"
                 summary.parent.mkdir(parents=True)
-                summary.write_text(json.dumps({"result": "failed", "reason": "PermissionError",
-                                               "launcher_update_required": marker}), encoding="utf-8")
+                summary.write_text(json.dumps({"result": "failed", "reason": "user action required",
+                                               flag: marker}), encoding="utf-8")
                 args = build_parser().parse_args(["--project-root", temporary, "--codex-path", "codex.cmd"])
                 with patch("daily_supervisor.time.time", return_value=summary.stat().st_mtime + (-1 if fresh else 1)):
                     self.assertEqual(supervise(args), 2)
@@ -136,7 +142,7 @@ class DailySupervisorTests(unittest.TestCase):
                 self.assertEqual(repair.called, not defer)
                 log = next(root.glob("logs/supervisor/*/*/events.jsonl"))
                 events = [json.loads(line)["event"] for line in log.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual("repair_deferred_launcher_update" in events, defer)
+                self.assertEqual(event in events, defer)
                 notify.assert_not_called()
                 improve.assert_not_called()
 

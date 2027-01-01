@@ -784,6 +784,11 @@ def supervise(args: argparse.Namespace) -> int:
                              "请在交互桌面完成官方启动器更新及管理员确认，再正常续跑。已保留失败并停止自动修复",
                              reason=summary.get("reason"), summary=str(summary_path))
                 return 2
+            if summary.get("result") == "failed" and summary.get("age_verification_required") is True:
+                logger.event("repair_deferred_age_verification",
+                             "请在客户端手动完成年龄验证，再正常续跑。已保留失败并停止自动修复",
+                             reason=summary.get("reason"), summary=str(summary_path))
+                return 2
             if blocked and not repairable and summary.get("reached_end") is True:
                 logger.event("repair_deferred_receipts", "仅剩需原始凭据核账的阶段，保留失败并停止自动修复",
                              completion=latest_report, summary=str(summary_path))
